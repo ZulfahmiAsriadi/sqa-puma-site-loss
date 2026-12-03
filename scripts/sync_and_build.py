@@ -22,7 +22,7 @@ from collections import defaultdict
 import json
 import os
 
-excel_path = r"C:\Users\Zulfahmi Asriadi\.gemini\antigravity-ide\scratch\tracking_temp.xlsx"
+excel_path = os.environ.get("TRACKING_EXCEL") or r"C:\Users\Zulfahmi Asriadi\.gemini\antigravity-ide\scratch\tracking_temp.xlsx"
 z = zipfile.ZipFile(excel_path, 'r')
 
 shared_strings = []
@@ -63,6 +63,7 @@ rels = {rel.attrib['Id']: rel.attrib['Target'] for rel in rels_tree}
 
 sheet_aug_path = None
 sheet_sep_path = None
+sheet_oct_path = None
 sheet_ssgj_path = None
 ns = {'main': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
 for sheet in wb_tree.findall('.//main:sheet', ns):
@@ -76,15 +77,19 @@ for sheet in wb_tree.findall('.//main:sheet', ns):
             sheet_aug_path = full_target
         elif 'sep' in s_low and '26' in s_low:
             sheet_sep_path = full_target
+        elif ('oct' in s_low or 'okt' in s_low) and '26' in s_low:
+            sheet_oct_path = full_target
         elif 'ssgj' in s_low:
             sheet_ssgj_path = full_target
 
 if not sheet_aug_path:
-    sheet_aug_path = 'xl/worksheets/sheet7.xml'
+    sheet_aug_path = 'xl/worksheets/sheet8.xml'
 if not sheet_sep_path:
-    sheet_sep_path = 'xl/worksheets/sheet8.xml'
-if not sheet_ssgj_path and 'xl/worksheets/sheet10.xml' in z.namelist():
-    sheet_ssgj_path = 'xl/worksheets/sheet10.xml'
+    sheet_sep_path = 'xl/worksheets/sheet9.xml'
+if not sheet_oct_path and 'xl/worksheets/sheet10.xml' in z.namelist():
+    sheet_oct_path = 'xl/worksheets/sheet10.xml'
+if not sheet_ssgj_path and 'xl/worksheets/sheet11.xml' in z.namelist():
+    sheet_ssgj_path = 'xl/worksheets/sheet11.xml'
 
 # Load SSGJ lookup for any new sites in SEP '26
 ssgj_lookup = {}
@@ -142,25 +147,41 @@ def eval_priority_net(gap, rhi, trans, avail, pl):
         return 'P3'
     return 'Not Priority'
 
-def parse_sheet_dataset(sheet_path, fallback_aug_raw=None, prefix_kab_map=None):
+def parse_sheet_dataset(sheet_path, fallback_aug_raw=None, prefix_kab_map=None, fallback_sep_raw=None):
     headers_r3 = {}
+    hdr_row_num = 3
     with z.open(sheet_path) as f_hdr:
         for event, elem in ET.iterparse(f_hdr, events=('end',)):
             if elem.tag.endswith('row'):
-                if int(elem.attrib.get('r', 0)) == 3:
+                r_i = int(elem.attrib.get('r', 0))
+                if r_i in (2, 3, 4, 5):
+                    row_h = {}
                     for c in elem:
                         ref = c.attrib.get('r', '')
                         val = parse_cell(c)
                         if val is not None:
-                            headers_r3[col_letter(ref)] = str(val).strip().lower()
+                            row_h[col_letter(ref)] = str(val).strip().lower()
+                    if row_h.get('A', '').replace(' ', '') == 'siteid':
+                        headers_r3 = row_h
+                        hdr_row_num = r_i
+                        break
+                    if r_i == 3 and not headers_r3:
+                        headers_r3 = row_h
+                elif r_i > 5:
                     break
                 elem.clear()
 
-    is_compact_sep = (len(headers_r3) <= 30 and 'kabupaten' not in headers_r3.values())
-    is_user_sep26 = ('revenue' in headers_r3.get('E', '') and headers_r3.get('AC', '').startswith('action to be taken sqa'))
-    is_w_appended_sep = (headers_r3.get('W') == 'branch' and 'revenue' in headers_r3.get('E', ''))
+    is_user_oct26 = ('revenue' in headers_r3.get('F', '') and ('oct' in headers_r3.get('F', '') or 'okt' in headers_r3.get('F', '') or headers_r3.get('V', '').startswith('action to be taken sqa')))
+    is_compact_sep = (not is_user_oct26 and len(headers_r3) <= 30 and 'kabupaten' not in headers_r3.values())
+    is_user_sep26 = (not is_user_oct26 and 'revenue' in headers_r3.get('E', '') and headers_r3.get('AC', '').startswith('action to be taken sqa'))
+    is_w_appended_sep = (not is_user_oct26 and headers_r3.get('W') == 'branch' and 'revenue' in headers_r3.get('E', ''))
 
-    if is_user_sep26:
+    if is_user_oct26:
+        col_breakdown = 'AN'
+        col_nilai_cost = 'AO'
+        col_plan_improv = 'AP'
+        col_cek = 'AQ'
+    elif is_user_sep26:
         col_breakdown = 'AU'
         col_nilai_cost = 'AV'
         col_plan_improv = 'AW'
@@ -219,7 +240,7 @@ def parse_sheet_dataset(sheet_path, fallback_aug_raw=None, prefix_kab_map=None):
         for event, elem in ET.iterparse(f, events=('end',)):
             if elem.tag.endswith('row'):
                 r_idx = int(elem.attrib.get('r', 0))
-                if r_idx > 3:
+                if r_idx > hdr_row_num:
                     c_dict = {}
                     for c in elem:
                         ref = c.attrib.get('r', '')
@@ -230,11 +251,124 @@ def parse_sheet_dataset(sheet_path, fallback_aug_raw=None, prefix_kab_map=None):
 
                     if c_dict.get('A'):
                         sid = str(c_dict.get('A', '')).strip()
+                        if sid.lower() in ('siteid', 'site id', 'grand total', 'total'):
+                            elem.clear()
+                            continue
                         raw_by_sid[sid] = c_dict
                         fb = (fallback_aug_raw or {}).get(sid, {})
+                        fb_sep = (fallback_sep_raw or {}).get(sid, {})
                         s_ssgj = ssgj_lookup.get(sid, {})
 
-                        if is_user_sep26:
+                        def _pick(*vals):
+                            for v in vals:
+                                s = str(v or '').strip()
+                                if s and s not in ('#N/A', '#REF!', '#VALUE!', 'None', 'nan'):
+                                    return s
+                            return ''
+
+                        if is_user_oct26:
+                            # User's Oct '26 layout (Header Row 4, Data Row 5+, Cols A..AR):
+                            # E:Final Remark, F:Rev, G:Cost, H:Margin, I:%Margin, J:PnL, K:Inline SGGJ,
+                            # L:Program Group, M:GAP dist, N:Priority Sales, O:Priority Network, P:NOP,
+                            # Q:type site, R:status site Area, S:remark blacksite, T:Feedback Regional,
+                            # U:Site loss tracker, V:Action SQA, W:Update SQA, X:Action Sales, Y:Update Sales,
+                            # Z:Action NOP, AA:Update NOP, AB..AD:RHI, AE..AG:THI, AH:Transport, AI:BDBH,
+                            # AJ..AK:Avail, AL..AM:PL, AN:Breakdown Cost, AO:Nilai Cost, AP:Plan Improv, AQ:cek, AR:CDC
+                            rev = to_int(c_dict.get('F'))
+                            cost = to_int(c_dict.get('G'))
+                            margin = to_int(c_dict.get('H'))
+                            margin_pct = to_pct(c_dict.get('I'))
+                            pnl = _pick(c_dict.get('J')) or ('Loss' if margin < 0 else 'Profit')
+                            inline_ssgj = _pick(c_dict.get('K'), fb_sep.get('J'), fb.get('K')) or ('Inline' if sid in ssgj_lookup else 'Not Inline')
+                            prog_group = _pick(c_dict.get('L'), fb_sep.get('K'), fb.get('L'), s_ssgj.get('C')) or '-'
+                            gap = _pick(c_dict.get('M'))
+                            if not gap:
+                                if pnl == 'Profit':
+                                    gap = 'Profit'
+                                else:
+                                    am = abs(margin)
+                                    if am < 3000000: gap = '<3 Mio'
+                                    elif am < 5000000: gap = '3-5 Mio'
+                                    elif am < 10000000: gap = '5-10 Mio'
+                                    else: gap = '>10 Mio'
+                            nop = _pick(c_dict.get('P'), fb_sep.get('O'), fb.get('P')) or '-'
+                            branch = nop.replace('NOP ', '').strip() if nop.startswith('NOP ') else (_pick(fb.get('Q'), s_ssgj.get('AE')) or 'Unknown')
+                            kab = _pick(fb.get('R'), s_ssgj.get('AG'), SPECIAL_KAB_MAP.get(sid))
+                            if not kab and prefix_kab_map:
+                                mc = prefix_kab_map.get((sid[:3], nop), Counter()).most_common(1)
+                                kab = mc[0][0] if mc else 'KOTA AMBON'
+                            kab = kab or 'Unknown'
+                            type_site = _pick(c_dict.get('Q'), fb_sep.get('P'), fb.get('S'))
+                            bts_equip = _pick(fb.get('T')) or ('Combat' if type_site == 'Combat' else 'Macro')
+                            site_class = _pick(fb.get('U')) or 'BRONZE'
+                            status_oa = _pick(fb.get('V')) or 'OA'
+
+                            # Derive multi-month PnL status up to Oct '26 from SEP '26 history + Oct '26 PnL
+                            hist_pnls = []
+                            for hcol in ('Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'I'):
+                                hv = _pick(fb_sep.get(hcol))
+                                if hv in ('Profit', 'Loss'):
+                                    hist_pnls.append(hv)
+                            if not hist_pnls:
+                                for hcol in ('W', 'X', 'Y', 'Z', 'AA', 'AB', 'AC', 'J'):
+                                    hv = _pick(fb.get(hcol))
+                                    if hv in ('Profit', 'Loss'):
+                                        hist_pnls.append(hv)
+                            hist_pnls.append(pnl)
+                            if all(x == 'Loss' for x in hist_pnls):
+                                status_period = 'Cons. Loss'
+                            elif all(x == 'Profit' for x in hist_pnls):
+                                status_period = 'Cons. Profit'
+                            else:
+                                status_period = 'Flip Flop'
+
+                            # Live Oct '26 action/network columns with smart carry-over from SEP '26 -> Aug 26 when blank
+                            rhi_val = _pick(c_dict.get('AB'), fb_sep.get('AI'), fb.get('AN'))
+                            trans_val = _pick(c_dict.get('AH'), fb_sep.get('AO'), fb.get('AT'))
+                            avail_val = _pick(c_dict.get('AJ'), fb_sep.get('AQ'), fb.get('AV'))
+                            pl_val = _pick(c_dict.get('AL'), fb_sep.get('AS'), fb.get('AX'))
+
+                            raw_ps = _pick(c_dict.get('N'))
+                            raw_pn = _pick(c_dict.get('O'))
+                            oct_has_rhi = bool(_pick(c_dict.get('AB')))
+                            if pnl == 'Profit':
+                                p_sales = 'Not Priority'
+                                p_net = 'Not Priority'
+                            elif raw_ps in ('P1', 'P2', 'P3') or oct_has_rhi:
+                                p_sales = raw_ps or 'Not Priority'
+                                p_net = raw_pn or 'Not Priority'
+                            else:
+                                p_sales = eval_priority_sales(gap, rhi_val, trans_val, avail_val, pl_val)
+                                p_net = eval_priority_net(gap, rhi_val, trans_val, avail_val, pl_val)
+
+                            src_dict = {
+                                'AE': _pick(fb.get('AE')) or 'Non Intervention',
+                                'AF': _pick(fb.get('AF')),
+                                'AG': _pick(c_dict.get('U'), fb_sep.get('AB'), inline_ssgj),
+                                'AH': _pick(c_dict.get('V'), fb_sep.get('AC'), fb.get('AH')),
+                                'AI': _pick(c_dict.get('W'), fb_sep.get('AD'), fb.get('AI')),
+                                'AJ': _pick(c_dict.get('X'), fb_sep.get('AE'), fb.get('AJ')),
+                                'AK': _pick(c_dict.get('Y'), fb_sep.get('AF'), fb.get('AK')),
+                                'AL': _pick(c_dict.get('Z'), fb_sep.get('AG'), fb.get('AL')),
+                                'AM': _pick(c_dict.get('AA'), fb_sep.get('AH'), fb.get('AM')),
+                                'AN': rhi_val,
+                                'AO': _pick(c_dict.get('AC'), fb_sep.get('AJ'), fb.get('AO')),
+                                'AP': _pick(c_dict.get('AD'), fb_sep.get('AK'), fb.get('AP')),
+                                'AQ': _pick(c_dict.get('AE'), fb_sep.get('AL'), fb.get('AQ')),
+                                'AR': _pick(c_dict.get('AF'), fb_sep.get('AM'), fb.get('AR')),
+                                'AS': _pick(c_dict.get('AG'), fb_sep.get('AN'), fb.get('AS')),
+                                'AT': trans_val,
+                                'AU': _pick(c_dict.get('AI'), fb_sep.get('AP'), fb.get('AU')),
+                                'AV': avail_val,
+                                'AW': _pick(c_dict.get('AK'), fb_sep.get('AR'), fb.get('AW')),
+                                'AX': pl_val,
+                                'AY': _pick(c_dict.get('AM'), fb_sep.get('AT'), fb.get('AY')),
+                                '__breakdown': _pick(c_dict.get('AN'), fb_sep.get('AU'), fb.get('AZ')),
+                                '__nilai_cost': _pick(c_dict.get('AO'), fb_sep.get('AV'), fb.get('BA')),
+                                '__plan_improv': _pick(c_dict.get('AP'), fb_sep.get('AW'), fb.get('BB')),
+                                '__cek': _pick(c_dict.get('AQ'), fb_sep.get('AX'), fb.get('BC')),
+                            }
+                        elif is_user_sep26:
                             # User's manual SEP '26 layout (A..AY):
                             # E:Rev, F:Cost, G:Margin, H:%Margin, I:PnL, J:Inline SGGJ, K:Program Group,
                             # L:GAP dist, M:Priority Sales, N:Priority Network, O:NOP, P:type site,
@@ -274,7 +408,6 @@ def parse_sheet_dataset(sheet_path, fallback_aug_raw=None, prefix_kab_map=None):
                             site_class = fb.get('U', 'BRONZE')
                             status_oa = fb.get('V', 'OA')
                             status_period = c_dict.get('Y', '')
-                            cek_from_sep = c_dict.get('AX') or fb.get('BC', '')
                             src_dict = {
                                 'AE': fb.get('AE', 'Non Intervention'),
                                 'AF': fb.get('AF', ''),
@@ -297,10 +430,10 @@ def parse_sheet_dataset(sheet_path, fallback_aug_raw=None, prefix_kab_map=None):
                                 'AW': c_dict.get('AR', ''),
                                 'AX': c_dict.get('AS', ''),
                                 'AY': c_dict.get('AT', ''),
-                                col_breakdown: c_dict.get('AU', ''),
-                                (col_nilai_cost or 'BA'): c_dict.get('AV', ''),
-                                col_plan_improv: c_dict.get('AW', ''),
-                                col_cek: cek_from_sep,
+                                '__breakdown': c_dict.get('AU', ''),
+                                '__nilai_cost': c_dict.get('AV', ''),
+                                '__plan_improv': c_dict.get('AW', ''),
+                                '__cek': c_dict.get('AX', ''),
                             }
                         elif is_compact_sep:
                             rev = to_int(c_dict.get('E'))
@@ -338,7 +471,11 @@ def parse_sheet_dataset(sheet_path, fallback_aug_raw=None, prefix_kab_map=None):
                                 p_sales = old_ps if old_ps in ('P1', 'P2', 'P3') else eval_priority_sales(gap, fb.get('AN'), fb.get('AT'), fb.get('AV'), fb.get('AX'))
                                 p_net = old_pn if old_pn in ('P1', 'P2', 'P3') else eval_priority_net(gap, fb.get('AN'), fb.get('AT'), fb.get('AV'), fb.get('AX'))
                             status_period = c_dict.get('T') or fb.get('AD', '')
-                            src_dict = fb
+                            src_dict = dict(fb)
+                            src_dict['__breakdown'] = fb.get('AZ', '')
+                            src_dict['__nilai_cost'] = fb.get('BA', '')
+                            src_dict['__plan_improv'] = fb.get('BB', '')
+                            src_dict['__cek'] = fb.get('BC', '')
                         elif is_w_appended_sep:
                             rev = to_int(c_dict.get('E'))
                             cost = to_int(c_dict.get('F'))
@@ -381,10 +518,10 @@ def parse_sheet_dataset(sheet_path, fallback_aug_raw=None, prefix_kab_map=None):
                                 'AW': c_dict.get('AY', ''),
                                 'AX': c_dict.get('AZ', ''),
                                 'AY': c_dict.get('BA', ''),
-                                col_breakdown: c_dict.get('BB', ''),
-                                (col_nilai_cost or 'BA'): c_dict.get('BC', ''),
-                                col_plan_improv: c_dict.get('BD', ''),
-                                col_cek: c_dict.get('BE', ''),
+                                '__breakdown': c_dict.get('BB', ''),
+                                '__nilai_cost': c_dict.get('BC', ''),
+                                '__plan_improv': c_dict.get('BD', ''),
+                                '__cek': c_dict.get('BE', ''),
                             }
                         else:
                             rev = to_int(c_dict.get('F'))
@@ -405,7 +542,17 @@ def parse_sheet_dataset(sheet_path, fallback_aug_raw=None, prefix_kab_map=None):
                             inline_ssgj = c_dict.get('K', '')
                             prog_group = c_dict.get('L', '')
                             status_period = c_dict.get('AD', '')
-                            src_dict = c_dict
+                            src_dict = dict(c_dict)
+                            src_dict['__breakdown'] = c_dict.get(col_breakdown, '')
+                            src_dict['__nilai_cost'] = c_dict.get(col_nilai_cost or 'BA', '')
+                            src_dict['__plan_improv'] = c_dict.get(col_plan_improv, '')
+                            src_dict['__cek'] = c_dict.get(col_cek, '')
+
+                        def clean_text(v, strip_zero=False):
+                            s = str(v or '').strip()
+                            if s in ('#N/A', 'None', 'nan', '') or (strip_zero and s == '0'):
+                                return ''
+                            return s
 
                         payload_val = src_dict.get('AF')
                         payload_formatted = '-'
@@ -423,32 +570,48 @@ def parse_sheet_dataset(sheet_path, fallback_aug_raw=None, prefix_kab_map=None):
                         action_nop = src_dict.get('AL', '')
                         update_action_nop = src_dict.get('AM', '')
 
-                        breakdown_val = str(src_dict.get(col_breakdown, '') or '').strip()
-                        if breakdown_val in ['#N/A', '-', 'None', 'nan']:
+                        breakdown_val = clean_text(src_dict.get('__breakdown', ''))
+                        if breakdown_val == '-':
                             breakdown_val = ''
 
                         nilai_cost_val = ''
-                        nc_col = col_nilai_cost or 'BA'
-                        raw_nc = src_dict.get(nc_col, '')
+                        raw_nc = src_dict.get('__nilai_cost', '')
                         if raw_nc and str(raw_nc).strip() not in ['#N/A', '-', 'None', 'nan']:
                             try:
                                 nilai_cost_val = str(round(float(raw_nc)))
                             except Exception:
                                 nilai_cost_val = str(raw_nc).strip()
 
-                        pi_col = col_plan_improv if not is_compact_sep else 'BB'
-                        plan_improv_val = str(src_dict.get(pi_col, '') or '').strip()
-                        if plan_improv_val in ['#N/A', '-', 'None', 'nan']:
+                        plan_improv_val = clean_text(src_dict.get('__plan_improv', ''))
+                        if plan_improv_val == '-':
                             plan_improv_val = ''
 
-                        ck_col = col_cek if not is_compact_sep else 'BC'
-                        cek_val = str(src_dict.get(ck_col, '') or '').strip()
-                        if cek_val in ['#N/A', '-', 'None', 'nan']:
+                        cek_val = clean_text(src_dict.get('__cek', ''))
+                        if cek_val == '-':
                             cek_val = ''
+
+                        raw_bdbh = clean_text(src_dict.get('AU', ''))
+                        if raw_bdbh == '-':
+                            bdbh_formatted = ''
+                        elif raw_bdbh:
+                            try:
+                                bdbh_formatted = f"{float(raw_bdbh):.2f}%"
+                            except Exception:
+                                bdbh_formatted = raw_bdbh
+                        else:
+                            bdbh_formatted = ''
+
+                        avail_status_val = clean_text(src_dict.get('AV', ''))
+                        plan_avail_val = clean_text(src_dict.get('AW', ''), strip_zero=True)
+                        if plan_avail_val == '-':
+                            plan_avail_val = ''
+                        status_pl_val = clean_text(src_dict.get('AX', ''), strip_zero=True)
+                        if status_pl_val == '-':
+                            status_pl_val = ''
 
                         row = [
                             sid,                        # 0: siteid
-                            c_dict.get('B') or fb.get('B', ''), # 1: sitename
+                            _pick(c_dict.get('B'), fb_sep.get('B'), fb.get('B')), # 1: sitename
                             nop,                        # 2: nop (Column P)
                             branch,                     # 3: branch (Column Q)
                             kab,                        # 4: kabupaten (Column R)
@@ -473,17 +636,17 @@ def parse_sheet_dataset(sheet_path, fallback_aug_raw=None, prefix_kab_map=None):
                             update_action_sales,        # 23: update_action_sales (Column AK)
                             action_nop,                 # 24: action_nop (Column AL)
                             update_action_nop,          # 25: update_action_nop (Column AM)
-                            src_dict.get('AN', ''),     # 26: rhi_last (AN)
+                            clean_text(src_dict.get('AN', '')), # 26: rhi_last (AN)
                             src_dict.get('AO', ''),     # 27: rhi_root_cause (AO)
                             src_dict.get('AP', ''),     # 28: rhi_propose (AP)
-                            src_dict.get('AQ', ''),     # 29: thi_last (AQ)
+                            clean_text(src_dict.get('AQ', '')), # 29: thi_last (AQ)
                             src_dict.get('AR', ''),     # 30: thi_root_cause (AR)
                             src_dict.get('AS', ''),     # 31: thi_propose (AS)
-                            src_dict.get('AT', ''),     # 32: transport_type (AT)
-                            src_dict.get('AU', ''),     # 33: bdbh_util (AU)
-                            src_dict.get('AV', ''),     # 34: avail_status (AV)
-                            src_dict.get('AW', ''),     # 35: plan_avail (AW)
-                            src_dict.get('AX', ''),     # 36: status_pl_last (AX)
+                            clean_text(src_dict.get('AT', '')), # 32: transport_type (AT)
+                            bdbh_formatted,             # 33: bdbh_util (AU / AP)
+                            avail_status_val,           # 34: avail_status (AV / AQ)
+                            plan_avail_val,             # 35: plan_avail (AW / AR)
+                            status_pl_val,              # 36: status_pl_last (AX / AS)
                             src_dict.get('AY', ''),     # 37: propose_pl (AY)
                             breakdown_val,              # 38: breakdown_cost
                             plan_improv_val,            # 39: plan_improv_cost
@@ -676,11 +839,16 @@ for sid_k, d_k in aug_raw_by_sid.items():
     if kab_k:
         prefix_kab_map.setdefault((sid_k[:3], nop_k), Counter())[kab_k] += 1
 
-sep_rows, sep_kab_list, sep_branch_kab_summary, _ = parse_sheet_dataset(
+sep_rows, sep_kab_list, sep_branch_kab_summary, sep_raw_by_sid = parse_sheet_dataset(
     sheet_sep_path, fallback_aug_raw=aug_raw_by_sid, prefix_kab_map=prefix_kab_map
+)
+oct_rows, oct_kab_list, oct_branch_kab_summary, oct_raw_by_sid = parse_sheet_dataset(
+    sheet_oct_path, fallback_aug_raw=aug_raw_by_sid, prefix_kab_map=prefix_kab_map, fallback_sep_raw=sep_raw_by_sid
 )
 z.close()
 
+oct_meta = build_period_meta(oct_rows, oct_kab_list, 'OCT26')
+oct_meta['branchKabSummary'] = oct_branch_kab_summary
 sep_meta = build_period_meta(sep_rows, sep_kab_list, 'SEP26')
 sep_meta['branchKabSummary'] = sep_branch_kab_summary
 aug_meta = build_period_meta(aug_rows, aug_kab_list, 'AUG26')
@@ -693,77 +861,93 @@ def fmt_mov_badge(diff, suffix=''):
         return f'<span class="badge badge-danger">↑ +{diff}{suffix} (Naik)</span>'
     return f'<span class="badge badge-info">= 0{suffix} (Stabil)</span>'
 
-mov_ambon = sep_meta['branchStats']['AMBON']['loss_num'] - aug_meta['branchStats']['AMBON']['loss_num']
-mov_jayapura = sep_meta['branchStats']['JAYAPURA']['loss_num'] - aug_meta['branchStats']['JAYAPURA']['loss_num']
-mov_sorong = sep_meta['branchStats']['SORONG']['loss_num'] - aug_meta['branchStats']['SORONG']['loss_num']
-mov_timika = sep_meta['branchStats']['TIMIKA']['loss_num'] - aug_meta['branchStats']['TIMIKA']['loss_num']
-mov_all = sep_meta['branchStats']['ALL']['loss_num'] - aug_meta['branchStats']['ALL']['loss_num']
+mov_ambon = oct_meta['branchStats']['AMBON']['loss_num'] - sep_meta['branchStats']['AMBON']['loss_num']
+mov_jayapura = oct_meta['branchStats']['JAYAPURA']['loss_num'] - sep_meta['branchStats']['JAYAPURA']['loss_num']
+mov_sorong = oct_meta['branchStats']['SORONG']['loss_num'] - sep_meta['branchStats']['SORONG']['loss_num']
+mov_timika = oct_meta['branchStats']['TIMIKA']['loss_num'] - sep_meta['branchStats']['TIMIKA']['loss_num']
+mov_all = oct_meta['branchStats']['ALL']['loss_num'] - sep_meta['branchStats']['ALL']['loss_num']
 
-# Default active dataset on load is SEP '26
-rows = sep_rows
-kab_list = sep_kab_list
-branch_kab_summary = sep_branch_kab_summary
+# Default active dataset on load is Oct '26
+rows = oct_rows
+kab_list = oct_kab_list
+branch_kab_summary = oct_branch_kab_summary
 
-# Compute Aug -> Sep site status transitions (Loss -> Profit and Profit -> Loss)
-aug_by_sid = {r[0]: r for r in aug_rows}
-sep_by_sid = {r[0]: r for r in sep_rows}
-flip_items = []
-for sid, r_sep in sep_by_sid.items():
-    r_aug = aug_by_sid.get(sid)
-    if not r_aug:
-        continue
-    p_aug, p_sep = r_aug[13], r_sep[13]
-    if (p_aug == 'Loss' and p_sep == 'Profit') or (p_aug == 'Profit' and p_sep == 'Loss'):
-        flip_items.append({
-            't': 'REC' if p_sep == 'Profit' else 'REG',
-            'sid': sid,
-            'name': r_sep[1],
-            'nop': r_sep[2],
-            'br': r_sep[3],
-            'kab': r_sep[4],
-            'revAug': r_aug[9],
-            'revSep': r_sep[9],
-            'costAug': r_aug[10],
-            'costSep': r_sep[10],
-            'mAug': r_aug[11],
-            'mSep': r_sep[11],
-            'delta': r_sep[11] - r_aug[11],
-            'pctAug': r_aug[12],
-            'pctSep': r_sep[12],
-            'gapAug': r_aug[14],
-            'gapSep': r_sep[14],
-            'sqa': r_sep[20] or r_sep[21] or '-',
-            'tracker': r_sep[42] or '-',
-            'statusSep': r_sep[40] or '-',
-        })
+def build_flip_dataset(prev_rows, curr_rows, prev_meta, curr_meta, prev_full, curr_full, prev_short, curr_short, sheet_curr):
+    prev_by_sid = {r[0]: r for r in prev_rows}
+    curr_by_sid = {r[0]: r for r in curr_rows}
+    items = []
+    for sid, r_curr in curr_by_sid.items():
+        r_prev = prev_by_sid.get(sid)
+        if not r_prev:
+            continue
+        p_prev, p_curr = r_prev[13], r_curr[13]
+        if (p_prev == 'Loss' and p_curr == 'Profit') or (p_prev == 'Profit' and p_curr == 'Loss'):
+            items.append({
+                't': 'REC' if p_curr == 'Profit' else 'REG',
+                'sid': sid,
+                'name': r_curr[1],
+                'nop': r_curr[2],
+                'br': r_curr[3],
+                'kab': r_curr[4],
+                'revPrev': r_prev[9],
+                'revCurr': r_curr[9],
+                'costPrev': r_prev[10],
+                'costCurr': r_curr[10],
+                'mPrev': r_prev[11],
+                'mCurr': r_curr[11],
+                'delta': r_curr[11] - r_prev[11],
+                'pctPrev': r_prev[12],
+                'pctCurr': r_curr[12],
+                'gapPrev': r_prev[14],
+                'gapCurr': r_curr[14],
+                'sqa': r_curr[20] or r_curr[21] or '-',
+                'tracker': r_curr[42] or '-',
+                'statusCurr': r_curr[40] or '-',
+            })
+    rec_c = sum(1 for x in items if x['t'] == 'REC')
+    reg_c = sum(1 for x in items if x['t'] == 'REG')
+    stay_l = sum(1 for sid, r_curr in curr_by_sid.items() if sid in prev_by_sid and prev_by_sid[sid][13] == 'Loss' and r_curr[13] == 'Loss')
+    drop_l = sum(1 for sid, r_prev in prev_by_sid.items() if sid not in curr_by_sid and r_prev[13] == 'Loss')
+    new_l = sum(1 for sid, r_curr in curr_by_sid.items() if sid not in prev_by_sid and r_curr[13] == 'Loss')
+    return {
+        'items': items,
+        'recCount': rec_c,
+        'regCount': reg_c,
+        'stayLossCount': stay_l,
+        'droppedLossCount': drop_l,
+        'newLossCount': new_l,
+        'prevLossTotal': prev_meta['branchStats']['ALL']['loss_num'],
+        'currLossTotal': curr_meta['branchStats']['ALL']['loss_num'],
+        'prevFull': prev_full,
+        'currFull': curr_full,
+        'prevShort': prev_short,
+        'currShort': curr_short,
+        'sheetCurr': sheet_curr,
+    }
 
-flip_rec_count = sum(1 for x in flip_items if x['t'] == 'REC')
-flip_reg_count = sum(1 for x in flip_items if x['t'] == 'REG')
-flip_stay_loss_count = sum(1 for sid, r_sep in sep_by_sid.items() if sid in aug_by_sid and aug_by_sid[sid][13] == 'Loss' and r_sep[13] == 'Loss')
-flip_dropped_loss_count = sum(1 for sid, r_aug in aug_by_sid.items() if sid not in sep_by_sid and r_aug[13] == 'Loss')
-flip_new_sep_count = sum(1 for sid in sep_by_sid if sid not in aug_by_sid)
+flip_oct_data = build_flip_dataset(sep_rows, oct_rows, sep_meta, oct_meta, 'September 2026', 'Oktober 2026', 'Sep', 'Okt', "Oct '26")
+flip_sep_data = build_flip_dataset(aug_rows, sep_rows, aug_meta, sep_meta, 'Agustus 2026', 'September 2026', 'Agu', 'Sep', "SEP '26")
 
-flip_data = {
-    'items': flip_items,
-    'recCount': flip_rec_count,
-    'regCount': flip_reg_count,
-    'stayLossCount': flip_stay_loss_count,
-    'droppedLossCount': flip_dropped_loss_count,
-    'newSepCount': flip_new_sep_count,
-    'augLossTotal': aug_meta['branchStats']['ALL']['loss_num'],
-    'sepLossTotal': sep_meta['branchStats']['ALL']['loss_num'],
-}
-json_flip_data = json.dumps(flip_data, separators=(',', ':'))
+flip_rec_count = flip_oct_data['recCount']
+flip_reg_count = flip_oct_data['regCount']
+flip_stay_loss_count = flip_oct_data['stayLossCount']
+flip_dropped_loss_count = flip_oct_data['droppedLossCount']
+flip_new_loss_count = flip_oct_data['newLossCount']
+
+json_flip_datasets = json.dumps({'OCT26': flip_oct_data, 'SEP26': flip_sep_data, 'AUG26': flip_sep_data}, separators=(',', ':'))
 
 json_aug_rows = json.dumps(rows, separators=(',', ':'))
 json_kab_list = json.dumps(kab_list, separators=(',', ':'))
 json_branch_kab_summary = json.dumps(branch_kab_summary, separators=(',', ':'))
-json_period_datasets = json.dumps({'SEP26': sep_meta, 'AUG26': aug_meta}, separators=(',', ':'))
+json_period_datasets = json.dumps({'OCT26': oct_meta, 'SEP26': sep_meta, 'AUG26': aug_meta}, separators=(',', ':'))
 
 import base64
-_logo_file = r"C:\Users\Zulfahmi Asriadi\sqa-puma-site-loss\sqa_puma_logo.png"
-if not os.path.exists(_logo_file):
-    _logo_file = r"c:\Users\Zulfahmi Asriadi\OneDrive - PT Telekomunikasi Selular\SQA PUMA\Site loss\sqa_puma_logo.png"
+_logo_candidates = [
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "sqa_puma_logo.png"),
+    r"C:\Users\Zulfahmi Asriadi\sqa-puma-site-loss\sqa_puma_logo.png",
+    r"c:\Users\Zulfahmi Asriadi\OneDrive - PT Telekomunikasi Selular\SQA PUMA\Site loss\sqa_puma_logo.png",
+]
+_logo_file = next((p for p in _logo_candidates if os.path.exists(p)), _logo_candidates[0])
 with open(_logo_file, "rb") as _lf:
     _logo_b64 = base64.b64encode(_lf.read()).decode("utf-8")
 logo_data_uri = f"data:image/png;base64,{_logo_b64}"
@@ -3279,23 +3463,27 @@ html_template = f"""<!DOCTYPE html>
         <p>
           <span>Regional 11 Papua Maluku (Area 4)</span>
           <span>•</span>
-          <span class="badge-live"><span class="pulse-dot"></span> <span id="header-baseline-text">BASELINE SEPTEMBER 2026</span></span>
+          <span class="badge-live"><span class="pulse-dot"></span> <span id="header-baseline-text">BASELINE OKTOBER 2026</span></span>
           <span>•</span>
           <span>Target H2: 93.0%</span>
         </p>
       </div>
     </div>
     <div class="header-actions">
-      <!-- Switch Periode Data (Agustus 2026 <-> September 2026) -->
-      <div class="period-switcher-group" title="Klik untuk beralih antara Data Agustus 2026 (Sheet Aug 26) dan Data September 2026 (Sheet SEP '26)">
+      <!-- Switch Periode Data (Agustus 2026 <-> September 2026 <-> Oktober 2026) -->
+      <div class="period-switcher-group" title="Klik untuk beralih antara Data Agustus 2026, September 2026, dan Oktober 2026">
         <span class="period-switcher-label">📅 Periode:</span>
         <button type="button" class="period-switch-btn" id="btn-period-aug" onclick="switchPeriod('AUG26')">
           <span>Agustus '26</span>
           <span class="period-pill-count" id="pill-loss-aug">{aug_meta['branchStats']['ALL']['loss']} Loss</span>
         </button>
-        <button type="button" class="period-switch-btn active" id="btn-period-sep" onclick="switchPeriod('SEP26')">
+        <button type="button" class="period-switch-btn" id="btn-period-sep" onclick="switchPeriod('SEP26')">
           <span>September '26</span>
           <span class="period-pill-count" id="pill-loss-sep">{sep_meta['branchStats']['ALL']['loss']} Loss</span>
+        </button>
+        <button type="button" class="period-switch-btn active" id="btn-period-oct" onclick="switchPeriod('OCT26')">
+          <span>Oktober '26</span>
+          <span class="period-pill-count" id="pill-loss-oct">{oct_meta['branchStats']['ALL']['loss']} Loss</span>
         </button>
       </div>
 
@@ -3325,11 +3513,11 @@ html_template = f"""<!DOCTYPE html>
   <div class="filter-bar glass">
     <div class="filter-group">
       <span class="filter-label">Branch Focus:</span>
-      <button class="filter-pill active" id="branch-pill-ALL" onclick="setBranchFilter('ALL')">All Papua Maluku ({sep_meta['branchStats']['ALL']['total']})</button>
-      <button class="filter-pill" id="branch-pill-AMBON" onclick="setBranchFilter('AMBON')">Ambon ({sep_meta['branchStats']['AMBON']['total']})</button>
-      <button class="filter-pill" id="branch-pill-JAYAPURA" onclick="setBranchFilter('JAYAPURA')">Jayapura ({sep_meta['branchStats']['JAYAPURA']['total']})</button>
-      <button class="filter-pill" id="branch-pill-SORONG" onclick="setBranchFilter('SORONG')">Sorong ({sep_meta['branchStats']['SORONG']['total']})</button>
-      <button class="filter-pill" id="branch-pill-TIMIKA" onclick="setBranchFilter('TIMIKA')">Timika ({sep_meta['branchStats']['TIMIKA']['total']})</button>
+      <button class="filter-pill active" id="branch-pill-ALL" onclick="setBranchFilter('ALL')">All Papua Maluku ({oct_meta['branchStats']['ALL']['total']})</button>
+      <button class="filter-pill" id="branch-pill-AMBON" onclick="setBranchFilter('AMBON')">Ambon ({oct_meta['branchStats']['AMBON']['total']})</button>
+      <button class="filter-pill" id="branch-pill-JAYAPURA" onclick="setBranchFilter('JAYAPURA')">Jayapura ({oct_meta['branchStats']['JAYAPURA']['total']})</button>
+      <button class="filter-pill" id="branch-pill-SORONG" onclick="setBranchFilter('SORONG')">Sorong ({oct_meta['branchStats']['SORONG']['total']})</button>
+      <button class="filter-pill" id="branch-pill-TIMIKA" onclick="setBranchFilter('TIMIKA')">Timika ({oct_meta['branchStats']['TIMIKA']['total']})</button>
     </div>
 
     <!-- TAB LANGSUNG DI BRANCH FOCUS (BUKAN DI BAWAH) -->
@@ -3357,9 +3545,9 @@ html_template = f"""<!DOCTYPE html>
         <span class="kpi-title">Total Active Sites</span>
         <div class="kpi-icon" style="background:rgba(59,130,246,0.15);color:#60a5fa">📡</div>
       </div>
-      <div class="kpi-val" id="kpi-total-sites">{sep_meta['branchStats']['ALL']['total']} <span class="unit">sites</span></div>
+      <div class="kpi-val" id="kpi-total-sites">{oct_meta['branchStats']['ALL']['total']} <span class="unit">sites</span></div>
       <div class="kpi-sub" id="kpi-total-sub">
-        <span class="trend-up" style="color:#38bdf8">Sheet SEP '26</span> dibanding Agustus 2026 ({aug_meta['branchStats']['ALL']['total']})
+        <span class="trend-up" style="color:#38bdf8">Sheet Oct '26</span> dibanding September 2026 ({sep_meta['branchStats']['ALL']['total']})
       </div>
       <div class="progress-bar-container">
         <div class="progress-bar-fill" style="width: 100%; background: #3b82f6;"></div>
@@ -3368,29 +3556,29 @@ html_template = f"""<!DOCTYPE html>
 
     <div class="kpi-card glass">
       <div class="kpi-header">
-        <span class="kpi-title" id="kpi-profit-title">Profit Sites (Sep 26)</span>
+        <span class="kpi-title" id="kpi-profit-title">Profit Sites (Oct 26)</span>
         <div class="kpi-icon" style="background:rgba(16,185,129,0.15);color:#34d399">💰</div>
       </div>
-      <div class="kpi-val" id="kpi-profit-sites" style="color:#34d399">{sep_meta['branchStats']['ALL']['profit']} <span class="unit">sites</span></div>
+      <div class="kpi-val" id="kpi-profit-sites" style="color:#34d399">{oct_meta['branchStats']['ALL']['profit']} <span class="unit">sites</span></div>
       <div class="kpi-sub">
-        <span class="trend-up" id="kpi-profit-pct">{sep_meta['branchStats']['ALL']['pPct']}</span> <span id="kpi-profit-sub-label">dari populasi (↑ +22 site vs Agu)</span>
+        <span class="trend-up" id="kpi-profit-pct">{oct_meta['branchStats']['ALL']['pPct']}</span> <span id="kpi-profit-sub-label">dari populasi (↑ +{oct_meta['branchStats']['ALL']['profit_num'] - sep_meta['branchStats']['ALL']['profit_num']} site vs Sep)</span>
       </div>
       <div class="progress-bar-container">
-        <div class="progress-bar-fill" id="kpi-profit-bar" style="width: {sep_meta['branchStats']['ALL']['pPct']}; background: #10b981;"></div>
+        <div class="progress-bar-fill" id="kpi-profit-bar" style="width: {oct_meta['branchStats']['ALL']['pPct']}; background: #10b981;"></div>
       </div>
     </div>
 
     <div class="kpi-card glass">
       <div class="kpi-header">
-        <span class="kpi-title" id="kpi-loss-title">Non-Profit / Loss Sites (Sep 26)</span>
+        <span class="kpi-title" id="kpi-loss-title">Non-Profit / Loss Sites (Oct 26)</span>
         <div class="kpi-icon" style="background:rgba(239,68,68,0.15);color:#f87171">⚠️</div>
       </div>
-      <div class="kpi-val" id="kpi-loss-sites" style="color:#f87171">{sep_meta['branchStats']['ALL']['loss']} <span class="unit">sites</span></div>
+      <div class="kpi-val" id="kpi-loss-sites" style="color:#f87171">{oct_meta['branchStats']['ALL']['loss']} <span class="unit">sites</span></div>
       <div class="kpi-sub">
-        <span class="trend-down" id="kpi-loss-pct">{sep_meta['branchStats']['ALL']['lPct']}</span> <span id="kpi-loss-sub-label">rasio loss (↓ -25 site membaik vs Agu)</span>
+        <span class="trend-down" id="kpi-loss-pct">{oct_meta['branchStats']['ALL']['lPct']}</span> <span id="kpi-loss-sub-label">rasio loss (↓ {mov_all} site membaik vs Sep)</span>
       </div>
       <div class="progress-bar-container">
-        <div class="progress-bar-fill" id="kpi-loss-bar" style="width: {sep_meta['branchStats']['ALL']['lPct']}; background: #ef4444;"></div>
+        <div class="progress-bar-fill" id="kpi-loss-bar" style="width: {oct_meta['branchStats']['ALL']['lPct']}; background: #ef4444;"></div>
       </div>
     </div>
 
@@ -3399,12 +3587,12 @@ html_template = f"""<!DOCTYPE html>
         <span class="kpi-title">H2 Target Gap Recovery</span>
         <div class="kpi-icon" style="background:rgba(245,158,11,0.15);color:#fbbf24">🎯</div>
       </div>
-      <div class="kpi-val" id="kpi-gap-sites" style="color:#fbbf24">{sep_meta['branchStats']['ALL']['gap']} <span class="unit">sites</span></div>
-      <div class="kpi-sub">
-        Site perlu diselamatkan tembus <strong style="color:#fff;margin-left:4px">93.0%</strong>
+      <div class="kpi-val" id="kpi-gap-sites" style="color:#34d399">{oct_meta['branchStats']['ALL']['gap']} <span class="unit">sites</span></div>
+      <div class="kpi-sub" id="kpi-gap-sub">
+        Target <strong style="color:#34d399;margin:0 4px">93.0% Tercapai ✓</strong> (Surplus {oct_meta['branchStats']['ALL']['gap']} site)
       </div>
       <div class="progress-bar-container">
-        <div class="progress-bar-fill" style="width: 85%; background: #f59e0b;"></div>
+        <div class="progress-bar-fill" id="kpi-gap-bar" style="width: 100%; background: #10b981;"></div>
       </div>
     </div>
   </div>
@@ -3415,7 +3603,7 @@ html_template = f"""<!DOCTYPE html>
       <div class="card-title-bar">
         <div class="card-title">
           <span class="dot"></span>
-          <span id="trend-chart-title">Tren % Profit Margin (Januari – September 2026)</span>
+          <span id="trend-chart-title">Tren % Profit Margin (Januari – Oktober 2026)</span>
         </div>
         <div class="chart-legend">
           <div class="legend-item"><span class="legend-color" style="background:#ff2a44"></span> R11 Total</div>
@@ -3437,7 +3625,7 @@ html_template = f"""<!DOCTYPE html>
           <span class="dot" style="background:#f87171"></span>
           <span id="side-card-title">Top Kota/Kabupaten Site Loss (Papua Maluku)</span>
         </div>
-        <span class="badge badge-danger" id="side-card-badge">Total: {sep_meta['branchStats']['ALL']['loss']} Sites</span>
+        <span class="badge badge-danger" id="side-card-badge">Total: {oct_meta['branchStats']['ALL']['loss']} Sites</span>
       </div>
 
       <div id="side-card-content" style="display:flex;flex-direction:column;gap:12px;margin-top:8px;">
@@ -3447,7 +3635,7 @@ html_template = f"""<!DOCTYPE html>
       <div id="side-card-alert" style="margin-top:20px;padding:12px 14px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.2);border-radius:10px;">
         <div style="font-size:12px;color:#fca5a5;font-weight:600;margin-bottom:3px" id="side-alert-title">⚠️ Focus Area: NOP Ambon</div>
         <div style="font-size:12px;color:var(--text-muted);line-height:1.5" id="side-alert-desc">
-          Ambon memiliki rasio loss 15.30% (achv 84.70% vs target 93%). Untuk mencapai target Regional, <strong>71 site di Ambon</strong> wajib dikonversi menjadi profit.
+          Ringkasan konsentrasi site loss per Kabupaten.
         </div>
       </div>
     </div>
@@ -3460,13 +3648,13 @@ html_template = f"""<!DOCTYPE html>
       <button class="tab-btn active" onclick="switchTab('tab-kabupaten')">
         🏙️ Branch Focus: Kota/Kabupaten & Progress Action <span class="badge badge-danger" style="font-size:10px;margin-left:4px">Per-City & Action</span>
       </button>
-      <button class="tab-btn" id="tab-btn-target" onclick="switchTab('tab-target')">🎯 Target vs Realisasi September 2026</button>
+      <button class="tab-btn" id="tab-btn-target" onclick="switchTab('tab-target')">🎯 Target vs Realisasi Oktober 2026</button>
       <button class="tab-btn" id="tab-btn-db" onclick="switchTab('tab-aug-db')" style="background:rgba(6,182,212,0.12);color:#38bdf8;border-color:rgba(6,182,212,0.35)">
-        <span id="tab-btn-db-label">📋 Database Site Sheet SEP '26</span> <span class="badge badge-info" id="tab-btn-db-badge" style="font-size:10px;margin-left:2px">51 Kolom</span>
+        <span id="tab-btn-db-label">📋 Database Site Sheet Oct '26</span> <span class="badge badge-info" id="tab-btn-db-badge" style="font-size:10px;margin-left:2px">44 Kolom</span>
       </button>
-      <button class="tab-btn" id="tab-btn-movement" onclick="switchTab('tab-movement')">📅 Pergerakan Bulanan (Jan – Sep 2026)</button>
+      <button class="tab-btn" id="tab-btn-movement" onclick="switchTab('tab-movement')">📅 Pergerakan Bulanan (Jan – Okt 2026)</button>
       <button class="tab-btn" id="tab-btn-flip" onclick="switchTab('tab-flip')">
-        🔄 Loss ↔ Profit (Agu → Sep) <span class="badge badge-success" style="font-size:10px;margin-left:2px" id="tab-btn-flip-badge">+{flip_rec_count} / -{flip_reg_count}</span>
+        <span id="tab-btn-flip-label">🔄 Loss ↔ Profit (Sep → Okt)</span> <span class="badge badge-success" style="font-size:10px;margin-left:2px" id="tab-btn-flip-badge">+{flip_rec_count} / -{flip_reg_count}</span>
       </button>
       <button class="tab-btn" onclick="switchTab('tab-gap')">📊 Matriks Defisit Gap (<3M s/d >10M)</button>
       <button class="tab-btn" onclick="switchTab('tab-regional')">🌐 Pembanding Nasional</button>
@@ -4246,7 +4434,7 @@ html_template = f"""<!DOCTYPE html>
     <div id="tab-movement" class="tab-pane">
       <div class="card-title-bar">
         <div>
-          <h3 style="font-size:15px;color:#fff">Tracking Historis Jumlah Site Loss Bulanan (Jan – Sep 2026)</h3>
+          <h3 style="font-size:15px;color:#fff">Tracking Historis Jumlah Site Loss Bulanan (Jan – Okt 2026)</h3>
           <p style="font-size:12px;color:var(--text-muted)">Rekapitulasi Non-Profit Site Movement Bulanan Regional 11 Papua Maluku</p>
         </div>
         <button class="btn-action" onclick="exportTableToCSV('movement-table', 'Monthly_Loss_Movement_2026.csv')">Export CSV</button>
@@ -4266,8 +4454,9 @@ html_template = f"""<!DOCTYPE html>
               <th>Jun</th>
               <th>Jul</th>
               <th>Agust</th>
-              <th style="background:rgba(14,165,233,0.2);color:#38bdf8">Sept</th>
-              <th>Tren (Agu ke Sep)</th>
+              <th>Sept</th>
+              <th style="background:rgba(16,185,129,0.22);color:#34d399">Okt</th>
+              <th>Tren (Sep ke Okt)</th>
             </tr>
           </thead>
           <tbody>
@@ -4282,7 +4471,8 @@ html_template = f"""<!DOCTYPE html>
               <td>119</td>
               <td>147</td>
               <td>{aug_meta['branchStats']['AMBON']['loss']}</td>
-              <td><strong style="color:#38bdf8">{sep_meta['branchStats']['AMBON']['loss']}</strong></td>
+              <td>{sep_meta['branchStats']['AMBON']['loss']}</td>
+              <td><strong style="color:#34d399">{oct_meta['branchStats']['AMBON']['loss']}</strong></td>
               <td>{fmt_mov_badge(mov_ambon)}</td>
             </tr>
             <tr>
@@ -4296,7 +4486,8 @@ html_template = f"""<!DOCTYPE html>
               <td>36</td>
               <td>41</td>
               <td>{aug_meta['branchStats']['JAYAPURA']['loss']}</td>
-              <td><strong style="color:#38bdf8">{sep_meta['branchStats']['JAYAPURA']['loss']}</strong></td>
+              <td>{sep_meta['branchStats']['JAYAPURA']['loss']}</td>
+              <td><strong style="color:#34d399">{oct_meta['branchStats']['JAYAPURA']['loss']}</strong></td>
               <td>{fmt_mov_badge(mov_jayapura)}</td>
             </tr>
             <tr>
@@ -4310,7 +4501,8 @@ html_template = f"""<!DOCTYPE html>
               <td>23</td>
               <td>31</td>
               <td>{aug_meta['branchStats']['SORONG']['loss']}</td>
-              <td><strong style="color:#38bdf8">{sep_meta['branchStats']['SORONG']['loss']}</strong></td>
+              <td>{sep_meta['branchStats']['SORONG']['loss']}</td>
+              <td><strong style="color:#34d399">{oct_meta['branchStats']['SORONG']['loss']}</strong></td>
               <td>{fmt_mov_badge(mov_sorong)}</td>
             </tr>
             <tr>
@@ -4324,7 +4516,8 @@ html_template = f"""<!DOCTYPE html>
               <td>20</td>
               <td>21</td>
               <td>{aug_meta['branchStats']['TIMIKA']['loss']}</td>
-              <td><strong style="color:#38bdf8">{sep_meta['branchStats']['TIMIKA']['loss']}</strong></td>
+              <td>{sep_meta['branchStats']['TIMIKA']['loss']}</td>
+              <td><strong style="color:#34d399">{oct_meta['branchStats']['TIMIKA']['loss']}</strong></td>
               <td>{fmt_mov_badge(mov_timika)}</td>
             </tr>
             <tr class="total-row">
@@ -4338,7 +4531,8 @@ html_template = f"""<!DOCTYPE html>
               <td><strong>198</strong></td>
               <td><strong>240</strong></td>
               <td><strong>{aug_meta['branchStats']['ALL']['loss']}</strong></td>
-              <td><strong style="color:#38bdf8">{sep_meta['branchStats']['ALL']['loss']}</strong></td>
+              <td><strong>{sep_meta['branchStats']['ALL']['loss']}</strong></td>
+              <td><strong style="color:#34d399">{oct_meta['branchStats']['ALL']['loss']}</strong></td>
               <td>{fmt_mov_badge(mov_all, ' Site')}</td>
             </tr>
           </tbody>
@@ -4346,27 +4540,27 @@ html_template = f"""<!DOCTYPE html>
       </div>
 
       <div id="flip-reconcile-banner" style="margin-top:16px;padding:14px 18px;border-radius:12px;background:rgba(15,23,42,0.55);border:1px solid rgba(56,189,248,0.25);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px">
-        <div style="font-size:12.5px;color:var(--text-muted)">
-          <strong style="color:#fff">Pergeseran Site Agustus → September 2026:</strong>
-          Tercatat <strong style="color:#34d399">{flip_rec_count} site Loss (Agu) → Profit (Sep)</strong> dan <strong style="color:#f87171">{flip_reg_count} site Profit (Agu) → Loss (Sep)</strong>.
+        <div style="font-size:12.5px;color:var(--text-muted)" id="flip-reconcile-text">
+          <strong style="color:#fff">Pergeseran Site September → Oktober 2026:</strong>
+          Tercatat <strong style="color:#34d399">{flip_rec_count} site Loss (Sep) → Profit (Okt)</strong> dan <strong style="color:#f87171">{flip_reg_count} site Profit (Sep) → Loss (Okt)</strong>.
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn-action" style="background:rgba(16,185,129,0.16);border-color:rgba(16,185,129,0.4);color:#34d399" onclick="openFlipTab('REC')">🟢 Lihat {flip_rec_count} Loss → Profit</button>
-          <button type="button" class="btn-action" style="background:rgba(239,68,68,0.16);border-color:rgba(239,68,68,0.4);color:#f87171" onclick="openFlipTab('REG')">🔴 Lihat {flip_reg_count} Profit → Loss</button>
+          <button type="button" class="btn-action" id="flip-banner-btn-rec" style="background:rgba(16,185,129,0.16);border-color:rgba(16,185,129,0.4);color:#34d399" onclick="openFlipTab('REC')">🟢 Lihat {flip_rec_count} Loss → Profit</button>
+          <button type="button" class="btn-action" id="flip-banner-btn-reg" style="background:rgba(239,68,68,0.16);border-color:rgba(239,68,68,0.4);color:#f87171" onclick="openFlipTab('REG')">🔴 Lihat {flip_reg_count} Profit → Loss</button>
         </div>
       </div>
     </div>
 
-    <!-- Tab 4B: Analisis & Grafik Loss <-> Profit (Agustus -> September 2026) -->
+    <!-- Tab 4B: Analisis & Grafik Loss <-> Profit (Dynamic Sep -> Okt / Agu -> Sep) -->
     <div id="tab-flip" class="tab-pane">
       <div class="card-title-bar">
         <div>
           <h3 style="font-size:16px;color:#fff;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-            <span>Analisis & Grafik Pergeseran Status Site (Agustus → September 2026)</span>
+            <span id="flip-main-title">Analisis & Grafik Pergeseran Status Site (September → Oktober 2026)</span>
             <span class="badge badge-info" id="flip-header-badge">{flip_rec_count + flip_reg_count} Site Berubah Status</span>
           </h3>
-          <p style="font-size:12px;color:var(--text-muted);margin-top:4px">
-            Daftar dan grafik site yang <strong>Loss di Agustus namun Profit di September ({flip_rec_count} site)</strong> serta sebaliknya <strong>Profit di Agustus menjadi Loss di September ({flip_reg_count} site)</strong>.
+          <p style="font-size:12px;color:var(--text-muted);margin-top:4px" id="flip-main-desc">
+            Daftar dan grafik site yang <strong>Loss di September namun Profit di Oktober ({flip_rec_count} site)</strong> serta sebaliknya <strong>Profit di September menjadi Loss di Oktober ({flip_reg_count} site)</strong>.
           </p>
         </div>
         <button class="btn-action" onclick="exportFlipToCSV()">
@@ -4380,37 +4574,37 @@ html_template = f"""<!DOCTYPE html>
         <div class="priority-kpi-item active" data-flip-kpi="ALL" onclick="setFlipMode('ALL')" title="Klik untuk menampilkan seluruh site yang berubah status">
           <div style="display:flex;justify-content:space-between;align-items:center">
             <span style="font-size:12px;color:#7dd3fc;font-weight:700">🔄 Total Site Berubah Status</span>
-            <span class="badge badge-info">{flip_rec_count + flip_reg_count} Sites</span>
+            <span class="badge badge-info" id="flip-kpi-tot-badge">{flip_rec_count + flip_reg_count} Sites</span>
           </div>
           <div style="font-size:24px;font-weight:800;color:#fff;margin:6px 0 2px" id="flip-kpi-total">{flip_rec_count + flip_reg_count} <span style="font-size:12px;color:var(--text-dim);font-weight:normal">sites</span></div>
           <div style="font-size:11px;color:var(--text-muted)" id="flip-kpi-net-sub">Net Status Flip: <strong style="color:#34d399">+{flip_rec_count - flip_reg_count} Profit</strong></div>
         </div>
 
-        <div class="priority-kpi-item" data-flip-kpi="REC" onclick="setFlipMode('REC')" title="Klik untuk memfilter list Loss Agustus → Profit September">
+        <div class="priority-kpi-item" data-flip-kpi="REC" onclick="setFlipMode('REC')" title="Klik untuk memfilter list Loss → Profit">
           <div style="display:flex;justify-content:space-between;align-items:center">
-            <span style="font-size:12px;color:#34d399;font-weight:700">🟢 Loss Agu → Profit Sep</span>
+            <span style="font-size:12px;color:#34d399;font-weight:700" id="flip-kpi-rec-lbl">🟢 Loss Sep → Profit Okt</span>
             <span class="badge badge-success" id="flip-kpi-rec-badge">{flip_rec_count} Membaik</span>
           </div>
           <div style="font-size:24px;font-weight:800;color:#34d399;margin:6px 0 2px" id="flip-kpi-rec">{flip_rec_count} <span style="font-size:12px;color:var(--text-dim);font-weight:normal">sites</span></div>
           <div style="font-size:11px;color:var(--text-muted)" id="flip-kpi-rec-sub">Klik untuk daftar site pulih</div>
         </div>
 
-        <div class="priority-kpi-item" data-flip-kpi="REG" onclick="setFlipMode('REG')" title="Klik untuk memfilter list Profit Agustus → Loss September">
+        <div class="priority-kpi-item" data-flip-kpi="REG" onclick="setFlipMode('REG')" title="Klik untuk memfilter list Profit → Loss">
           <div style="display:flex;justify-content:space-between;align-items:center">
-            <span style="font-size:12px;color:#f87171;font-weight:700">🔴 Profit Agu → Loss Sep</span>
+            <span style="font-size:12px;color:#f87171;font-weight:700" id="flip-kpi-reg-lbl">🔴 Profit Sep → Loss Okt</span>
             <span class="badge badge-danger" id="flip-kpi-reg-badge">{flip_reg_count} Loss Baru</span>
           </div>
           <div style="font-size:24px;font-weight:800;color:#f87171;margin:6px 0 2px" id="flip-kpi-reg">{flip_reg_count} <span style="font-size:12px;color:var(--text-dim);font-weight:normal">sites</span></div>
           <div style="font-size:11px;color:var(--text-muted)" id="flip-kpi-reg-sub">Klik untuk daftar site perlu kawal</div>
         </div>
 
-        <div class="priority-kpi-item" style="cursor:default" title="Rekonsiliasi total site loss Agustus ke September">
+        <div class="priority-kpi-item" style="cursor:default" title="Rekonsiliasi total site loss antar bulan">
           <div style="display:flex;justify-content:space-between;align-items:center">
             <span style="font-size:12px;color:#fbbf24;font-weight:700">🔁 Rekonsiliasi Total Loss</span>
-            <span class="badge badge-warning">{flip_stay_loss_count} Tetap Loss</span>
+            <span class="badge badge-warning" id="flip-kpi-stay-badge">{flip_stay_loss_count} Tetap Loss</span>
           </div>
-          <div style="font-size:20px;font-weight:800;color:#fff;margin:6px 0 2px">{aug_meta['branchStats']['ALL']['loss']} → {sep_meta['branchStats']['ALL']['loss']} <span style="font-size:12px;color:#34d399;font-weight:700">({mov_all:+d})</span></div>
-          <div style="font-size:11px;color:var(--text-muted)">{flip_stay_loss_count} tetap Loss + {flip_reg_count} baru ({flip_dropped_loss_count} Agu off)</div>
+          <div style="font-size:20px;font-weight:800;color:#fff;margin:6px 0 2px" id="flip-kpi-recon-val">{sep_meta['branchStats']['ALL']['loss']} → {oct_meta['branchStats']['ALL']['loss']} <span style="font-size:12px;color:#34d399;font-weight:700">({mov_all:+d})</span></div>
+          <div style="font-size:11px;color:var(--text-muted)" id="flip-kpi-recon-sub">{flip_stay_loss_count} tetap Loss + {flip_reg_count} baru ({flip_dropped_loss_count} Sep off)</div>
         </div>
       </div>
 
@@ -4418,7 +4612,7 @@ html_template = f"""<!DOCTYPE html>
       <div class="prog-charts-grid" style="margin-bottom:20px">
         <div class="prog-chart-box">
           <div class="prog-chart-title">
-            <span>📊 Grafik Flip Status per Branch (Agu → Sep)</span>
+            <span id="flip-br-chart-title">📊 Grafik Flip Status per Branch (Sep → Okt)</span>
             <span style="font-size:11px;color:var(--text-dim);font-weight:normal">Hijau: Membaik • Merah: Loss Baru • Klik Branch untuk filter</span>
           </div>
           <div id="flip-branch-chart" style="display:flex;flex-direction:column;gap:10px;margin-top:4px">
@@ -4428,7 +4622,7 @@ html_template = f"""<!DOCTYPE html>
 
         <div class="prog-chart-box">
           <div class="prog-chart-title">
-            <span>📈 Grafik Top Perubahan Margin Terbesar (Agu → Sep)</span>
+            <span id="flip-mg-chart-title">📈 Grafik Top Perubahan Margin Terbesar (Sep → Okt)</span>
             <span style="font-size:11px;color:var(--text-dim);font-weight:normal">Top Recovery vs Top Penurunan • Klik bar untuk cari</span>
           </div>
           <div id="flip-margin-chart" style="display:flex;flex-direction:column;gap:8px;margin-top:4px">
@@ -4442,8 +4636,8 @@ html_template = f"""<!DOCTYPE html>
         <div class="controls-primary-row">
           <div class="flip-mode-group">
             <button type="button" class="flip-mode-btn active-all" id="flip-btn-all" onclick="setFlipMode('ALL')">🔄 Semua Flip ({flip_rec_count + flip_reg_count})</button>
-            <button type="button" class="flip-mode-btn" id="flip-btn-rec" onclick="setFlipMode('REC')">🟢 Loss Agu → Profit Sep ({flip_rec_count})</button>
-            <button type="button" class="flip-mode-btn" id="flip-btn-reg" onclick="setFlipMode('REG')">🔴 Profit Agu → Loss Sep ({flip_reg_count})</button>
+            <button type="button" class="flip-mode-btn" id="flip-btn-rec" onclick="setFlipMode('REC')">🟢 Loss Sep → Profit Okt ({flip_rec_count})</button>
+            <button type="button" class="flip-mode-btn" id="flip-btn-reg" onclick="setFlipMode('REG')">🔴 Profit Sep → Loss Okt ({flip_reg_count})</button>
           </div>
 
           <div class="controls-primary-actions">
@@ -4480,11 +4674,12 @@ html_template = f"""<!DOCTYPE html>
               <th>Site Name</th>
               <th>Branch</th>
               <th>Kabupaten</th>
-              <th style="text-align:right">Margin Aug-26 (Rp)</th>
-              <th style="text-align:right">Margin Sep-26 (Rp)</th>
-              <th style="text-align:right">Delta (Sep − Agu)</th>
-              <th style="text-align:center">% Margin (Agu → Sep)</th>
-              <th>GAP Sep</th>
+              <th style="text-align:right" id="flip-th-mprev">Margin Sep-26 (Rp)</th>
+              <th style="text-align:right" id="flip-th-mcurr">Margin Oct-26 (Rp)</th>
+              <th style="text-align:right" id="flip-th-delta">Delta (Okt − Sep)</th>
+              <th style="text-align:center" id="flip-th-pct">% Margin (Sep → Okt)</th>
+              <th id="flip-th-gap">GAP Okt</th>
+              <th class="new-col-th" style="background:rgba(239,68,68,0.18);color:#fca5a5" id="flip-th-sqa">Action SQA (Oct '26)</th>
               <th>Site Loss Tracker</th>
             </tr>
           </thead>
@@ -4699,15 +4894,65 @@ html_template = f"""<!DOCTYPE html>
 
 <script>
   const periodDatasets = {json_period_datasets};
-  const flipDataset = {json_flip_data};
-  let activePeriod = 'SEP26';
-  let augData = periodDatasets.SEP26.rows;
-  let kabData = periodDatasets.SEP26.kabData;
-  let branchKabSummary = periodDatasets.SEP26.branchKabSummary;
+  const flipDatasets = {json_flip_datasets};
+  let activePeriod = 'OCT26';
+  let flipDataset = flipDatasets.OCT26;
+  let augData = periodDatasets.OCT26.rows;
+  let kabData = periodDatasets.OCT26.kabData;
+  let branchKabSummary = periodDatasets.OCT26.branchKabSummary;
+
+  const PERIOD_CFG = {{
+    OCT26: {{
+      urlKey: 'oct',
+      shortLabel: 'Okt 26',
+      fullLabel: 'Oktober 2026',
+      upperLabel: 'OKTOBER 2026',
+      sheetLabel: "Sheet Oct '26",
+      colLabel: '44 Kolom',
+      revCol: 'Revenue Oct-26 (Rp)',
+      statusCol: 'Status Oct',
+      fileTag: 'Oct26',
+      prevKey: 'SEP26',
+      prevLabel: 'September 2026',
+      prevShort: 'Sep',
+      btnId: 'btn-period-oct'
+    }},
+    SEP26: {{
+      urlKey: 'sep',
+      shortLabel: 'Sep 26',
+      fullLabel: 'September 2026',
+      upperLabel: 'SEPTEMBER 2026',
+      sheetLabel: "Sheet SEP '26",
+      colLabel: '51 Kolom',
+      revCol: 'Revenue Sep-26 (Rp)',
+      statusCol: 'Status Sep',
+      fileTag: 'Sep26',
+      prevKey: 'AUG26',
+      prevLabel: 'Agustus 2026',
+      prevShort: 'Agu',
+      btnId: 'btn-period-sep'
+    }},
+    AUG26: {{
+      urlKey: 'aug',
+      shortLabel: 'Agu 26',
+      fullLabel: 'Agustus 2026',
+      upperLabel: 'AGUSTUS 2026',
+      sheetLabel: 'Sheet Aug 26',
+      colLabel: '58 Kolom',
+      revCol: 'Revenue Aug-26 (Rp)',
+      statusCol: 'Status Aug',
+      fileTag: 'Aug26',
+      prevKey: null,
+      prevLabel: 'Juli 2026',
+      prevShort: 'Jul',
+      btnId: 'btn-period-aug'
+    }}
+  }};
 
   const monthsAug = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agust'];
   const monthsSep = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agust', 'Sept'];
-  let months = monthsSep;
+  const monthsOct = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agust', 'Sept', 'Okt'];
+  let months = monthsOct;
 
   const trendDataAug = {{
     TOTAL: [93.97, 91.37, 94.84, 92.43, 91.06, 92.74, 91.24, 91.33],
@@ -4717,13 +4962,20 @@ html_template = f"""<!DOCTYPE html>
     TIMIKA: [96.90, 92.46, 93.33, 92.81, 92.28, 96.49, 96.14, 95.83]
   }};
   const trendDataSep = {{
-    TOTAL: [93.97, 91.37, 94.84, 92.43, 91.06, 92.74, 91.24, 91.33, periodDatasets.SEP26.branchStats.ALL.pPctNum],
-    AMBON: [88.81, 82.83, 89.72, 84.76, 82.47, 85.61, 82.22, 82.94, periodDatasets.SEP26.branchStats.AMBON.pPctNum],
-    JAYAPURA: [95.24, 89.45, 92.92, 90.75, 90.03, 94.80, 94.08, 93.23, periodDatasets.SEP26.branchStats.JAYAPURA.pPctNum],
-    SORONG: [96.82, 91.24, 92.99, 92.36, 91.72, 96.34, 94.90, 96.19, periodDatasets.SEP26.branchStats.SORONG.pPctNum],
-    TIMIKA: [96.90, 92.46, 93.33, 92.81, 92.28, 96.49, 96.14, 95.83, periodDatasets.SEP26.branchStats.TIMIKA.pPctNum]
+    TOTAL: [...trendDataAug.TOTAL, periodDatasets.SEP26.branchStats.ALL.pPctNum],
+    AMBON: [...trendDataAug.AMBON, periodDatasets.SEP26.branchStats.AMBON.pPctNum],
+    JAYAPURA: [...trendDataAug.JAYAPURA, periodDatasets.SEP26.branchStats.JAYAPURA.pPctNum],
+    SORONG: [...trendDataAug.SORONG, periodDatasets.SEP26.branchStats.SORONG.pPctNum],
+    TIMIKA: [...trendDataAug.TIMIKA, periodDatasets.SEP26.branchStats.TIMIKA.pPctNum]
   }};
-  let trendData = trendDataSep;
+  const trendDataOct = {{
+    TOTAL: [...trendDataSep.TOTAL, periodDatasets.OCT26.branchStats.ALL.pPctNum],
+    AMBON: [...trendDataSep.AMBON, periodDatasets.OCT26.branchStats.AMBON.pPctNum],
+    JAYAPURA: [...trendDataSep.JAYAPURA, periodDatasets.OCT26.branchStats.JAYAPURA.pPctNum],
+    SORONG: [...trendDataSep.SORONG, periodDatasets.OCT26.branchStats.SORONG.pPctNum],
+    TIMIKA: [...trendDataSep.TIMIKA, periodDatasets.OCT26.branchStats.TIMIKA.pPctNum]
+  }};
+  let trendData = trendDataOct;
 
   const branchColorsDark = {{
     TOTAL: '#ff2a44',
@@ -4908,6 +5160,43 @@ html_template = f"""<!DOCTYPE html>
 
   function renderFlipSection() {{
     if (!flipDataset || !Array.isArray(flipDataset.items)) return;
+    const pS = flipDataset.prevShort || 'Sep';
+    const cS = flipDataset.currShort || 'Okt';
+    const pF = flipDataset.prevFull || 'September 2026';
+    const cF = flipDataset.currFull || 'Oktober 2026';
+    const shC = flipDataset.sheetCurr || "Oct '26";
+    const totFlip = flipDataset.recCount + flipDataset.regCount;
+    const diffLoss = flipDataset.currLossTotal - flipDataset.prevLossTotal;
+
+    // Sync dynamic Flip headers, badges, reconcile banner & table columns
+    const setTxt = (id, txt) => {{ const el = document.getElementById(id); if (el) el.innerText = txt; }};
+    const setHtml = (id, h) => {{ const el = document.getElementById(id); if (el) el.innerHTML = h; }};
+    setTxt('tab-btn-flip-label', `🔄 Loss ↔ Profit (${{pS}} → ${{cS}})`);
+    setTxt('tab-btn-flip-badge', `+${{flipDataset.recCount}} / -${{flipDataset.regCount}}`);
+    setTxt('flip-main-title', `Analisis & Grafik Pergeseran Status Site (${{pF}} → ${{cF}})`);
+    setTxt('flip-header-badge', `${{totFlip}} Site Berubah Status`);
+    setHtml('flip-main-desc', `Daftar dan grafik site yang <strong>Loss di ${{pF}} namun Profit di ${{cF}} (${{flipDataset.recCount}} site)</strong> serta sebaliknya <strong>Profit di ${{pF}} menjadi Loss di ${{cF}} (${{flipDataset.regCount}} site)</strong>.`);
+    setTxt('flip-kpi-tot-badge', `${{totFlip}} Sites`);
+    setTxt('flip-kpi-rec-lbl', `🟢 Loss ${{pS}} → Profit ${{cS}}`);
+    setTxt('flip-kpi-rec-badge', `${{flipDataset.recCount}} Membaik`);
+    setTxt('flip-kpi-reg-lbl', `🔴 Profit ${{pS}} → Loss ${{cS}}`);
+    setTxt('flip-kpi-reg-badge', `${{flipDataset.regCount}} Loss Baru`);
+    setTxt('flip-kpi-stay-badge', `${{flipDataset.stayLossCount}} Tetap Loss`);
+    setHtml('flip-kpi-recon-val', `${{flipDataset.prevLossTotal}} → ${{flipDataset.currLossTotal}} <span style="font-size:12px;color:${{diffLoss <= 0 ? '#34d399' : '#f87171'}};font-weight:700">(${{diffLoss >= 0 ? '+' : ''}}${{diffLoss}})</span>`);
+    const extraNewTxt = flipDataset.newLossCount ? ` + ${{flipDataset.newLossCount}} site baru` : '';
+    setTxt('flip-kpi-recon-sub', `${{flipDataset.stayLossCount}} tetap + ${{flipDataset.regCount}} flip${{extraNewTxt}} (${{flipDataset.droppedLossCount}} ${{pS}} off)`);
+    setTxt('flip-br-chart-title', `📊 Grafik Flip Status per Branch (${{pS}} → ${{cS}})`);
+    setTxt('flip-mg-chart-title', `📈 Grafik Top Perubahan Margin Terbesar (${{pS}} → ${{cS}})`);
+    setTxt('flip-th-mprev', `Margin ${{pS}}-26 (Rp)`);
+    setTxt('flip-th-mcurr', `Margin ${{cS}}-26 (Rp)`);
+    setTxt('flip-th-delta', `Delta (${{cS}} − ${{pS}})`);
+    setTxt('flip-th-pct', `% Margin (${{pS}} → ${{cS}})`);
+    setTxt('flip-th-gap', `GAP ${{cS}}`);
+    setTxt('flip-th-sqa', `Action SQA (${{shC}})`);
+    setHtml('flip-reconcile-text', `<strong style="color:#fff">Pergeseran Site ${{pF}} → ${{cF}}:</strong> Tercatat <strong style="color:#34d399">${{flipDataset.recCount}} site Loss (${{pS}}) → Profit (${{cS}})</strong> dan <strong style="color:#f87171">${{flipDataset.regCount}} site Profit (${{pS}}) → Loss (${{cS}})</strong>.`);
+    setTxt('flip-banner-btn-rec', `🟢 Lihat ${{flipDataset.recCount}} Loss → Profit`);
+    setTxt('flip-banner-btn-reg', `🔴 Lihat ${{flipDataset.regCount}} Profit → Loss`);
+
     const branchSel = document.getElementById('flip-filter-branch');
     const branchVal = branchSel ? branchSel.value : 'ALL';
     const sortVal = document.getElementById('flip-sort-select') ? document.getElementById('flip-sort-select').value : 'DELTA_ABS';
@@ -4917,9 +5206,9 @@ html_template = f"""<!DOCTYPE html>
     const btnAll = document.getElementById('flip-btn-all');
     const btnRec = document.getElementById('flip-btn-rec');
     const btnReg = document.getElementById('flip-btn-reg');
-    if (btnAll) btnAll.className = 'flip-mode-btn' + (activeFlipMode === 'ALL' ? ' active-all' : '');
-    if (btnRec) btnRec.className = 'flip-mode-btn' + (activeFlipMode === 'REC' ? ' active-rec' : '');
-    if (btnReg) btnReg.className = 'flip-mode-btn' + (activeFlipMode === 'REG' ? ' active-reg' : '');
+    if (btnAll) {{ btnAll.className = 'flip-mode-btn' + (activeFlipMode === 'ALL' ? ' active-all' : ''); btnAll.innerText = `🔄 Semua Flip (${{totFlip}})`; }}
+    if (btnRec) {{ btnRec.className = 'flip-mode-btn' + (activeFlipMode === 'REC' ? ' active-rec' : ''); btnRec.innerText = `🟢 Loss ${{pS}} → Profit ${{cS}} (${{flipDataset.recCount}})`; }}
+    if (btnReg) {{ btnReg.className = 'flip-mode-btn' + (activeFlipMode === 'REG' ? ' active-reg' : ''); btnReg.innerText = `🔴 Profit ${{pS}} → Loss ${{cS}} (${{flipDataset.regCount}})`; }}
 
     document.querySelectorAll('.priority-kpi-item[data-flip-kpi]').forEach(el => {{
       el.classList.toggle('active', el.getAttribute('data-flip-kpi') === activeFlipMode);
@@ -5005,7 +5294,7 @@ html_template = f"""<!DOCTYPE html>
           const col = isRec ? '#10b981' : '#ef4444';
           const grad = isRec ? 'linear-gradient(90deg,#059669,#34d399)' : 'linear-gradient(90deg,#dc2626,#f87171)';
           return `
-            <div class="flip-margin-row" onclick="focusFlipSite('${{x.sid}}')" title="${{x.name}} | Agu: Rp ${{Math.round(x.mAug).toLocaleString()}} → Sep: Rp ${{Math.round(x.mSep).toLocaleString()}}">
+            <div class="flip-margin-row" onclick="focusFlipSite('${{x.sid}}')" title="${{x.name}} | ${{pS}}: Rp ${{Math.round(x.mPrev).toLocaleString()}} → ${{cS}}: Rp ${{Math.round(x.mCurr).toLocaleString()}}">
               <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;margin-bottom:4px;gap:8px">
                 <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
                   <strong style="color:${{col}};font-family:'JetBrains Mono'">${{x.sid}}</strong>
@@ -5027,7 +5316,7 @@ html_template = f"""<!DOCTYPE html>
     let list = branchItems.filter(x => {{
       if (activeFlipMode !== 'ALL' && x.t !== activeFlipMode) return false;
       if (q) {{
-        const hay = `${{x.sid}} ${{x.name}} ${{x.br}} ${{x.kab}} ${{x.tracker}}`.toLowerCase();
+        const hay = `${{x.sid}} ${{x.name}} ${{x.br}} ${{x.kab}} ${{x.sqa}} ${{x.tracker}}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }}
       return true;
@@ -5044,22 +5333,22 @@ html_template = f"""<!DOCTYPE html>
     const tbody = document.getElementById('flip-tbody');
     if (!tbody) return;
     if (!list.length) {{
-      tbody.innerHTML = `<tr><td colspan="12" style="text-align:center;padding:36px;color:var(--text-muted)">Tidak ada site perubahan status yang cocok dengan filter</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="13" style="text-align:center;padding:36px;color:var(--text-muted)">Tidak ada site perubahan status yang cocok dengan filter</td></tr>`;
       return;
     }}
 
     tbody.innerHTML = list.map((x, idx) => {{
       const isRec = (x.t === 'REC');
       const dirBadge = isRec
-        ? `<span class="badge badge-success">🟢 Loss Agu → Profit Sep</span>`
-        : `<span class="badge badge-danger">🔴 Profit Agu → Loss Sep</span>`;
+        ? `<span class="badge badge-success">🟢 Loss ${{pS}} → Profit ${{cS}}</span>`
+        : `<span class="badge badge-danger">🔴 Profit ${{pS}} → Loss ${{cS}}</span>`;
       const dStr = (x.delta >= 0 ? '+' : '') + Math.round(x.delta).toLocaleString();
       const dColor = x.delta >= 0 ? '#34d399' : '#f87171';
-      let gapBadge = x.gapSep || '-';
-      if (x.gapSep === '>10 Mio') gapBadge = `<span class="badge badge-danger">&gt;10 Mio</span>`;
-      else if (x.gapSep === '5-10 Mio') gapBadge = `<span class="badge badge-warning">5-10 Mio</span>`;
-      else if (x.gapSep === '3-5 Mio' || x.gapSep === '<3 Mio') gapBadge = `<span class="badge badge-info">${{x.gapSep}}</span>`;
-      else if (x.gapSep === 'Profit') gapBadge = `<span class="badge badge-success">Profit</span>`;
+      let gapBadge = x.gapCurr || '-';
+      if (x.gapCurr === '>10 Mio') gapBadge = `<span class="badge badge-danger">&gt;10 Mio</span>`;
+      else if (x.gapCurr === '5-10 Mio') gapBadge = `<span class="badge badge-warning">5-10 Mio</span>`;
+      else if (x.gapCurr === '3-5 Mio' || x.gapCurr === '<3 Mio') gapBadge = `<span class="badge badge-info">${{x.gapCurr}}</span>`;
+      else if (x.gapCurr === 'Profit') gapBadge = `<span class="badge badge-success">Profit</span>`;
       const trkBadge = (x.tracker === 'Inline' || x.tracker === 'Program H2')
         ? `<span class="badge" style="background:rgba(245,158,11,0.2);color:#fbbf24;border:1px solid rgba(245,158,11,0.4)">${{x.tracker}}</span>`
         : (x.tracker || '-');
@@ -5071,11 +5360,12 @@ html_template = f"""<!DOCTYPE html>
         <td title="${{x.name}}" style="max-width:210px;overflow:hidden;text-overflow:ellipsis">${{x.name}}</td>
         <td><span class="badge" style="background:rgba(255,255,255,0.06);color:#94a3b8">${{x.br}}</span></td>
         <td>${{x.kab}}</td>
-        <td style="text-align:right;font-family:'JetBrains Mono';color:${{x.mAug < 0 ? '#f87171' : '#34d399'}}">${{Math.round(x.mAug).toLocaleString()}}</td>
-        <td style="text-align:right;font-family:'JetBrains Mono';font-weight:700;color:${{x.mSep < 0 ? '#f87171' : '#34d399'}}">${{Math.round(x.mSep).toLocaleString()}}</td>
+        <td style="text-align:right;font-family:'JetBrains Mono';color:${{x.mPrev < 0 ? '#f87171' : '#34d399'}}">${{Math.round(x.mPrev).toLocaleString()}}</td>
+        <td style="text-align:right;font-family:'JetBrains Mono';font-weight:700;color:${{x.mCurr < 0 ? '#f87171' : '#34d399'}}">${{Math.round(x.mCurr).toLocaleString()}}</td>
         <td style="text-align:right;font-family:'JetBrains Mono';font-weight:700;color:${{dColor}}">${{dStr}}</td>
-        <td style="text-align:center;font-family:'JetBrains Mono'">${{x.pctAug}}% → <strong>${{x.pctSep}}%</strong></td>
+        <td style="text-align:center;font-family:'JetBrains Mono'">${{x.pctPrev}}% → <strong>${{x.pctCurr}}%</strong></td>
         <td>${{gapBadge}}</td>
+        <td class="new-col-td" style="color:#fca5a5">${{x.sqa}}</td>
         <td>${{trkBadge}}</td>
       </tr>`;
     }}).join('');
@@ -5083,28 +5373,30 @@ html_template = f"""<!DOCTYPE html>
 
   function exportFlipToCSV() {{
     if (!flipDataset || !Array.isArray(flipDataset.items)) return;
+    const pS = flipDataset.prevShort || 'Sep';
+    const cS = flipDataset.currShort || 'Okt';
     const branchVal = document.getElementById('flip-filter-branch') ? document.getElementById('flip-filter-branch').value : 'ALL';
     const q = (document.getElementById('flip-search-input') ? document.getElementById('flip-search-input').value : '').toLowerCase().trim();
     const list = flipDataset.items.filter(x => {{
       if (branchVal !== 'ALL' && x.br !== branchVal) return false;
       if (activeFlipMode !== 'ALL' && x.t !== activeFlipMode) return false;
       if (q) {{
-        const hay = `${{x.sid}} ${{x.name}} ${{x.br}} ${{x.kab}} ${{x.tracker}}`.toLowerCase();
+        const hay = `${{x.sid}} ${{x.name}} ${{x.br}} ${{x.kab}} ${{x.sqa}} ${{x.tracker}}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }}
       return true;
     }});
-    const headers = ['Arah Transisi', 'Site ID', 'Site Name', 'NOP', 'Branch', 'Kabupaten', 'Margin Aug-26 (Rp)', 'Margin Sep-26 (Rp)', 'Delta Margin (Rp)', '% Margin Agu', '% Margin Sep', 'GAP Sep', 'Site Loss Tracker'];
+    const headers = ['Arah Transisi', 'Site ID', 'Site Name', 'NOP', 'Branch', 'Kabupaten', `Margin ${{pS}}-26 (Rp)`, `Margin ${{cS}}-26 (Rp)`, 'Delta Margin (Rp)', `% Margin ${{pS}}`, `% Margin ${{cS}}`, `GAP ${{cS}}`, `Action SQA (${{cS}} 26)`, 'Site Loss Tracker'];
     const csv = [headers.map(h => `"${{h}}"`).join(',')];
     list.forEach(x => {{
-      const dir = x.t === 'REC' ? 'Loss Agu -> Profit Sep' : 'Profit Agu -> Loss Sep';
-      const vals = [dir, x.sid, x.name, x.nop, x.br, x.kab, x.mAug, x.mSep, x.delta, x.pctAug + '%', x.pctSep + '%', x.gapSep, x.tracker];
+      const dir = x.t === 'REC' ? `Loss ${{pS}} -> Profit ${{cS}}` : `Profit ${{pS}} -> Loss ${{cS}}`;
+      const vals = [dir, x.sid, x.name, x.nop, x.br, x.kab, x.mPrev, x.mCurr, x.delta, x.pctPrev + '%', x.pctCurr + '%', x.gapCurr, x.sqa, x.tracker];
       csv.push(vals.map(v => `"${{String(v || '').replace(/"/g, '""')}}"`).join(','));
     }});
     const blob = new Blob([csv.join('\\n')], {{ type: 'text/csv;charset=utf-8;' }});
     const link = document.createElement('a');
     link.href = URL.createObjectURL(blob);
-    link.download = `Flip_Status_Aug_Sep_2026_${{new Date().toISOString().slice(0,10)}}.csv`;
+    link.download = `Flip_Status_${{pS}}_${{cS}}_2026_${{new Date().toISOString().slice(0,10)}}.csv`;
     link.click();
   }}
 
@@ -5132,23 +5424,23 @@ html_template = f"""<!DOCTYPE html>
 
     const summary = branchKabSummary[branch] || branchKabSummary['ALL'];
     const totalLoss = summary.total_loss;
-    const isSep = (activePeriod === 'SEP26');
+    const cfg = PERIOD_CFG[activePeriod] || PERIOD_CFG.OCT26;
     const curStats = periodDatasets[activePeriod].branchStats;
 
     if (branch === 'ALL') {{
-      titleElem.innerText = `Top Kota/Kabupaten Site Loss (${{isSep ? 'Sep 26' : 'Agu 26'}})`;
+      titleElem.innerText = `Top Kota/Kabupaten Site Loss (${{cfg.shortLabel}})`;
       badgeElem.innerText = `Total: ${{totalLoss}} Sites`;
-      alertTitle.innerText = `⚠️ Top Critical Kabupaten se-Regional (${{isSep ? 'September 2026' : 'Agustus 2026'}})`;
+      alertTitle.innerText = `⚠️ Top Critical Kabupaten se-Regional (${{cfg.fullLabel}})`;
       const top4 = summary.kabs.slice(0, 4).map(k => `<strong>${{k.name}} (${{k.loss}} site)</strong>`).join(', ');
       alertDesc.innerHTML = `Konsentrasi site loss terbesar berada di ${{top4}}.`;
     }} else {{
-      titleElem.innerText = `Sebaran Site Loss Kota/Kabupaten — Branch ${{branch}} (${{isSep ? 'Sep 26' : 'Agu 26'}})`;
+      titleElem.innerText = `Sebaran Site Loss Kota/Kabupaten — Branch ${{branch}} (${{cfg.shortLabel}})`;
       badgeElem.innerText = `Total: ${{totalLoss}} Sites Loss`;
       const bStat = curStats[branch];
       const top2 = summary.kabs.slice(0, 2).map(k => `<strong>${{k.name}} (${{k.loss}} site)</strong>`).join(' dan ');
-      if (branch === 'AMBON') {{
-        alertTitle.innerText = '⚠️ Focus Area: NOP Ambon';
-        alertDesc.innerHTML = `Ambon memiliki <strong>${{bStat.loss}} site loss</strong> (achv ${{bStat.pPct}}). Terkonsentrasi di ${{top2}}. Perlu rescue <strong>${{Math.abs(bStat.gap_num)}} site</strong> untuk capai target 93%.`;
+      if (bStat.gap_num < 0) {{
+        alertTitle.innerText = `⚠️ Focus Area: NOP ${{branch}}`;
+        alertDesc.innerHTML = `${{branch}} memiliki <strong>${{bStat.loss}} site loss</strong> (achv ${{bStat.pPct}}). Terkonsentrasi di ${{top2}}. Perlu rescue <strong>${{Math.abs(bStat.gap_num)}} site</strong> untuk capai target 93%.`;
       }} else {{
         alertTitle.innerText = `🎯 Focus Area: Branch ${{branch}}`;
         alertDesc.innerHTML = `${{branch}} memiliki <strong>${{bStat.loss}} site loss</strong> (achv ${{bStat.pPct}} - Target Tercapai ✓). Konsentrasi loss utama di ${{top2}}.`;
@@ -5177,12 +5469,12 @@ html_template = f"""<!DOCTYPE html>
   }}
 
   function renderPeriodStaticTables() {{
-    const isSep = (activePeriod === 'SEP26');
+    const cfg = PERIOD_CFG[activePeriod] || PERIOD_CFG.OCT26;
     const ds = periodDatasets[activePeriod];
     const bs = ds.branchStats;
     const gm = ds.gapMatrix;
-    const pLabel = isSep ? 'September 2026' : 'Agustus 2026';
-    const sLabel = isSep ? "Sheet SEP '26" : 'Sheet Aug 26';
+    const pLabel = cfg.fullLabel;
+    const sLabel = cfg.sheetLabel;
 
     // 1. Target vs Realisasi Table
     const tTitle = document.getElementById('target-tab-title');
@@ -5215,6 +5507,7 @@ html_template = f"""<!DOCTYPE html>
         </tr>`;
       }});
       const stAll = bs.ALL;
+      const allAch = stAll.gap_num >= 0;
       rowsHtml += `<tr class="total-row">
         <td><strong>TOTAL R11 (PAPUA MALUKU)</strong></td>
         <td><strong>${{stAll.total}}</strong></td>
@@ -5222,9 +5515,9 @@ html_template = f"""<!DOCTYPE html>
         <td><strong>${{stAll.loss}}</strong></td>
         <td><strong>${{stAll.target}}</strong></td>
         <td><span class="badge badge-warning">93.0%</span></td>
-        <td><strong style="color:#fbbf24">${{stAll.pPct}}</strong></td>
-        <td><span class="badge ${{stAll.gap_num >= 0 ? 'badge-success' : 'badge-danger'}}">${{stAll.gap}} Site</span></td>
-        <td><span class="badge badge-warning">Gap Defisit: ${{Math.abs(stAll.gap_num)}} Site</span></td>
+        <td><strong style="color:${{allAch ? '#34d399' : '#fbbf24'}}">${{stAll.pPct}}</strong></td>
+        <td><span class="badge ${{allAch ? 'badge-success' : 'badge-danger'}}">${{stAll.gap}} Site</span></td>
+        <td><span class="badge ${{allAch ? 'badge-success' : 'badge-warning'}}">${{allAch ? ('Target Tercapai ✓ (+' + stAll.gap_num + ' Site)') : ('Gap Defisit: ' + Math.abs(stAll.gap_num) + ' Site')}}</span></td>
       </tr>`;
       tBody.innerHTML = rowsHtml;
     }}
@@ -5279,7 +5572,7 @@ html_template = f"""<!DOCTYPE html>
     }}
 
     // 3. Database Tab Labels & Dropdowns
-    const colLabel = isSep ? '51 Kolom' : '58 Kolom';
+    const colLabel = cfg.colLabel;
     const tabBtnTarget = document.getElementById('tab-btn-target');
     if (tabBtnTarget) tabBtnTarget.innerText = `🎯 Target vs Realisasi ${{pLabel}}`;
     const tabBtnDbLabel = document.getElementById('tab-btn-db-label');
@@ -5293,9 +5586,9 @@ html_template = f"""<!DOCTYPE html>
     const dbDesc = document.getElementById('db-tab-desc');
     if (dbDesc) dbDesc.innerHTML = `Menampilkan seluruh data site ${{sLabel}} beserta <strong>Kelas Site</strong>, <strong>Status OA</strong>, <strong>Action SQA, Sales & NOP</strong>, performa THI, Transport, BDBH, Availability, dan Status PL.`;
     const thRev = document.getElementById('th-db-rev');
-    if (thRev) thRev.innerText = isSep ? 'Revenue Sep-26 (Rp)' : 'Revenue Aug-26 (Rp)';
+    if (thRev) thRev.innerText = cfg.revCol;
     const thSt = document.getElementById('th-db-status');
-    if (thSt) thSt.innerText = isSep ? 'Status Sep' : 'Status Aug';
+    if (thSt) thSt.innerText = cfg.statusCol;
 
     // Update NOP, PnL, OA, Priority & Site Loss Tracker dropdown option texts
     const progPnl = document.getElementById('prog-filter-pnl');
@@ -5321,7 +5614,7 @@ html_template = f"""<!DOCTYPE html>
       const sel = document.getElementById(selId);
       if (!sel || !countsMap) return;
       const prevVal = sel.value || 'ALL';
-      const preferredOrder = isSep ? ['Inline', 'Not Inline'] : ['Program H2', '0', '#N/A'];
+      const preferredOrder = (activePeriod === 'OCT26' || activePeriod === 'SEP26') ? ['Inline', 'Not Inline'] : ['Program H2', '0', '#N/A'];
       const seen = new Set();
       const keys = [];
       preferredOrder.forEach(k => {{
@@ -5388,11 +5681,11 @@ html_template = f"""<!DOCTYPE html>
         ? achieved.map(b => `NOP ${{b.charAt(0) + b.slice(1).toLowerCase()}} (<strong>${{bs[b].pPct}}</strong>)`).join(', ')
         : 'Belum ada branch mencapai >= 93%';
       let deltaLine = '';
-      if (isSep && periodDatasets.AUG26) {{
-        const augLossAll = periodDatasets.AUG26.branchStats.ALL.loss_num;
-        const diffLoss = bs.ALL.loss_num - augLossAll;
+      if (cfg.prevKey && periodDatasets[cfg.prevKey]) {{
+        const prevLossAll = periodDatasets[cfg.prevKey].branchStats.ALL.loss_num;
+        const diffLoss = bs.ALL.loss_num - prevLossAll;
         const diffLabel = diffLoss <= 0 ? `turun <strong>${{diffLoss}} site</strong>` : `naik <strong>+${{diffLoss}} site</strong>`;
-        deltaLine = `Total site loss Regional ${{diffLabel}} (dari ${{augLossAll}} di Agustus menjadi <strong>${{bs.ALL.loss}} site loss</strong> di September, capaian R11 di <strong>${{bs.ALL.pPct}}</strong>).`;
+        deltaLine = `Total site loss Regional ${{diffLabel}} (dari ${{prevLossAll}} di ${{cfg.prevLabel}} menjadi <strong>${{bs.ALL.loss}} site loss</strong> di ${{pLabel}}, capaian R11 di <strong>${{bs.ALL.pPct}}</strong>${{bs.ALL.gap_num >= 0 ? ' — Target 93% Tercapai ✓' : ''}}).`;
       }} else {{
         deltaLine = `Total site loss Regional tercatat <strong>${{bs.ALL.loss}} site loss</strong> dengan capaian profitabilitas R11 di <strong>${{bs.ALL.pPct}}</strong> (target H2 93.0%).`;
       }}
@@ -5413,7 +5706,7 @@ html_template = f"""<!DOCTYPE html>
           <br>• <em>Branch Timika (${{bs.TIMIKA.loss}} Loss):</em> ${{fmtTopKabs('TIMIKA', 3)}}.
         </li>
         <li>
-          <strong>Switch Periode & Action Tracking Real-Time:</strong> Gunakan tombol <strong>Periode Data (Agustus '26 / September '26)</strong> di bagian atas untuk membandingkan data bulan Agustus dan September secara instan. Seluruh keterangan lapangan tersinkronisasi langsung dengan sheet <code>SEP '26</code> dan <code>Aug 26</code>.
+          <strong>Switch Periode & Action Tracking Real-Time:</strong> Gunakan tombol <strong>Periode Data (Agustus '26 / September '26 / Oktober '26)</strong> di bagian atas untuk membandingkan data antar bulan secara instan. Seluruh keterangan lapangan tersinkronisasi langsung dengan sheet <code>Oct '26</code>, <code>SEP '26</code>, dan <code>Aug 26</code>.
         </li>
       `;
     }}
@@ -5422,31 +5715,30 @@ html_template = f"""<!DOCTYPE html>
   function switchPeriod(periodKey, silent = false) {{
     if (!periodDatasets[periodKey]) return;
     activePeriod = periodKey;
-    const isSep = (periodKey === 'SEP26');
+    const cfg = PERIOD_CFG[periodKey] || PERIOD_CFG.OCT26;
     const ds = periodDatasets[periodKey];
+    const bs = ds.branchStats;
 
     augData = ds.rows;
     kabData = ds.kabData;
     branchKabSummary = ds.branchKabSummary;
-    months = isSep ? monthsSep : monthsAug;
-    trendData = isSep ? trendDataSep : trendDataAug;
+    flipDataset = flipDatasets[periodKey] || flipDatasets.OCT26;
+    months = periodKey === 'OCT26' ? monthsOct : (periodKey === 'SEP26' ? monthsSep : monthsAug);
+    trendData = periodKey === 'OCT26' ? trendDataOct : (periodKey === 'SEP26' ? trendDataSep : trendDataAug);
 
-    // Update Period Switcher Buttons
-    const btnAug = document.getElementById('btn-period-aug');
-    const btnSep = document.getElementById('btn-period-sep');
-    if (btnAug) btnAug.classList.toggle('active', !isSep);
-    if (btnSep) btnSep.classList.toggle('active', isSep);
+    // Update Period Switcher Buttons (3 periods)
+    ['AUG26', 'SEP26', 'OCT26'].forEach(pk => {{
+      const btn = document.getElementById(PERIOD_CFG[pk].btnId);
+      if (btn) btn.classList.toggle('active', pk === periodKey);
+    }});
 
     // Update Header Badge & Trend Chart Title
     const hdrText = document.getElementById('header-baseline-text');
-    if (hdrText) hdrText.innerText = isSep ? 'BASELINE SEPTEMBER 2026' : 'BASELINE AGUSTUS 2026';
+    if (hdrText) hdrText.innerText = `BASELINE ${{cfg.upperLabel}}`;
     const trTitle = document.getElementById('trend-chart-title');
-    if (trTitle) trTitle.innerText = isSep
-      ? 'Tren % Profit Margin (Januari – September 2026)'
-      : 'Tren % Profit Margin (Januari – Agustus 2026)';
+    if (trTitle) trTitle.innerText = `Tren % Profit Margin (Januari – ${{cfg.fullLabel}})`;
 
     // Update Branch Filter Pills Counts
-    const bs = ds.branchStats;
     const pillAll = document.getElementById('branch-pill-ALL');
     if (pillAll) pillAll.innerText = `All Papua Maluku (${{bs.ALL.total}})`;
     const pillAmb = document.getElementById('branch-pill-AMBON');
@@ -5460,36 +5752,40 @@ html_template = f"""<!DOCTYPE html>
 
     // Update KPI Card Titles & Subtexts
     const kpiProfTitle = document.getElementById('kpi-profit-title');
-    if (kpiProfTitle) kpiProfTitle.innerText = isSep ? 'Profit Sites (Sep 26)' : 'Profit Sites (Aug 26)';
+    if (kpiProfTitle) kpiProfTitle.innerText = `Profit Sites (${{cfg.shortLabel}})`;
     const kpiLossTitle = document.getElementById('kpi-loss-title');
-    if (kpiLossTitle) kpiLossTitle.innerText = isSep ? 'Non-Profit / Loss Sites (Sep 26)' : 'Non-Profit / Loss Sites (Aug 26)';
+    if (kpiLossTitle) kpiLossTitle.innerText = `Non-Profit / Loss Sites (${{cfg.shortLabel}})`;
     const kpiTotSub = document.getElementById('kpi-total-sub');
-    if (kpiTotSub) {{
-      kpiTotSub.innerHTML = isSep
-        ? `<span class="trend-up" style="color:#38bdf8">Sheet SEP '26</span> dibanding Agustus 2026 (${{periodDatasets.AUG26.branchStats.ALL.total}})`
-        : `<span class="trend-up">↑ +51</span> dibanding Juli 2026 (2,740)`;
-    }}
     const kpiProfSub = document.getElementById('kpi-profit-sub-label');
-    if (kpiProfSub) kpiProfSub.innerText = isSep ? 'dari populasi (↑ +22 site vs Agu)' : 'dari total populasi';
     const kpiLossSub = document.getElementById('kpi-loss-sub-label');
-    if (kpiLossSub) kpiLossSub.innerText = isSep ? 'rasio loss (↓ -25 site membaik vs Agu)' : 'ratio kerugian';
+    if (cfg.prevKey && periodDatasets[cfg.prevKey]) {{
+      const prevBs = periodDatasets[cfg.prevKey].branchStats.ALL;
+      const dProf = bs.ALL.profit_num - prevBs.profit_num;
+      const dLoss = bs.ALL.loss_num - prevBs.loss_num;
+      if (kpiTotSub) kpiTotSub.innerHTML = `<span class="trend-up" style="color:#38bdf8">${{cfg.sheetLabel}}</span> dibanding ${{cfg.prevLabel}} (${{prevBs.total}})`;
+      if (kpiProfSub) kpiProfSub.innerText = `dari populasi (${{dProf >= 0 ? '↑ +' : '↓ '}}${{dProf}} site vs ${{cfg.prevShort}})`;
+      if (kpiLossSub) kpiLossSub.innerText = `rasio loss (${{dLoss <= 0 ? '↓ ' + dLoss + ' site membaik' : '↑ +' + dLoss + ' site'}} vs ${{cfg.prevShort}})`;
+    }} else {{
+      if (kpiTotSub) kpiTotSub.innerHTML = `<span class="trend-up">↑ +51</span> dibanding Juli 2026 (2,740)`;
+      if (kpiProfSub) kpiProfSub.innerText = 'dari total populasi';
+      if (kpiLossSub) kpiLossSub.innerText = 'ratio kerugian';
+    }}
 
     renderPeriodStaticTables();
     setBranchFilter(activeBranch, true);
     applyProgFilters();
     applyAugFilters();
+    if (typeof renderFlipSection === 'function') renderFlipSection();
 
     try {{
       const u = new URL(window.location.href);
-      u.searchParams.set('period', isSep ? 'sep' : 'aug');
+      u.searchParams.set('period', cfg.urlKey);
       window.history.replaceState({{}}, '', u.toString());
     }} catch (e) {{}}
 
     if (!silent) {{
       showToast(
-        isSep
-          ? `📅 Beralih ke Data Terbaru: September 2026 (Sheet SEP '26 — ${{bs.ALL.loss}} Site Loss)`
-          : `📅 Beralih ke Data Historis: Agustus 2026 (Sheet Aug 26 — ${{bs.ALL.loss}} Site Loss)`,
+        `📅 Beralih ke Data ${{cfg.fullLabel}} (${{cfg.sheetLabel}} — ${{bs.ALL.loss}} Site Loss | Achv ${{bs.ALL.pPct}})`,
         true
       );
     }}
@@ -5509,6 +5805,8 @@ html_template = f"""<!DOCTYPE html>
     const kpiProfit = document.getElementById('kpi-profit-sites');
     const kpiLoss = document.getElementById('kpi-loss-sites');
     const kpiGap = document.getElementById('kpi-gap-sites');
+    const kpiGapSub = document.getElementById('kpi-gap-sub');
+    const kpiGapBar = document.getElementById('kpi-gap-bar');
     const profitPct = document.getElementById('kpi-profit-pct');
     const lossPct = document.getElementById('kpi-loss-pct');
     const profitBar = document.getElementById('kpi-profit-bar');
@@ -5520,6 +5818,17 @@ html_template = f"""<!DOCTYPE html>
     kpiProfit.innerHTML = `${{cur.profit}} <span class="unit">sites</span>`;
     kpiLoss.innerHTML = `${{cur.loss}} <span class="unit">sites</span>`;
     kpiGap.innerHTML = `${{cur.gap}} <span class="unit">sites</span>`;
+    const isSurplus = cur.gap_num >= 0;
+    kpiGap.style.color = isSurplus ? '#34d399' : '#fbbf24';
+    if (kpiGapSub) {{
+      kpiGapSub.innerHTML = isSurplus
+        ? `Target <strong style="color:#34d399;margin:0 4px">93.0% Tercapai ✓</strong> (Surplus ${{cur.gap}} site)`
+        : `Site perlu diselamatkan tembus <strong style="color:#fff;margin-left:4px">93.0%</strong>`;
+    }}
+    if (kpiGapBar) {{
+      kpiGapBar.style.width = isSurplus ? '100%' : Math.max(15, Math.min(95, Math.round(cur.pPctNum / 93.0 * 100))) + '%';
+      kpiGapBar.style.background = isSurplus ? '#10b981' : '#f59e0b';
+    }}
     profitPct.innerText = cur.pPct;
     lossPct.innerText = cur.lPct;
     profitBar.style.width = cur.pPct;
@@ -5717,6 +6026,33 @@ html_template = f"""<!DOCTYPE html>
       return `<span class="badge" style="background:rgba(168,85,247,0.25);color:#d8b4fe;border:1px solid rgba(168,85,247,0.5);font-weight:700">📌 P3</span>`;
     }}
     return `<span class="badge badge-info">${{val}}</span>`;
+  }}
+
+  function fmtPassFailBadge(v) {{
+    if (!v) return '-';
+    const s = String(v).trim();
+    const u = s.toUpperCase();
+    if (u === 'PASS') return `<span class="badge badge-success">${{s}}</span>`;
+    if (u === 'FAIL') return `<span class="badge badge-danger">${{s}}</span>`;
+    return s;
+  }}
+
+  function fmtPlWeekBadge(v) {{
+    if (!v) return '-';
+    const s = String(v).trim();
+    const u = s.toUpperCase();
+    if (u === 'CLEAR') return `<span class="badge badge-success">${{s}}</span>`;
+    if (u === 'SPIKE') return `<span class="badge badge-danger">${{s}}</span>`;
+    return `<span class="badge badge-warning">${{s}}</span>`;
+  }}
+
+  function fmtAvailBadge(v) {{
+    if (!v) return '-';
+    const s = String(v).trim();
+    const u = s.toUpperCase();
+    if (u === 'ACHIEVED') return `<span class="badge badge-success">${{s}}</span>`;
+    if (u === 'NOT ACHIEVED') return `<span class="badge badge-danger">${{s}}</span>`;
+    return s;
   }}
 
   function isFilledVal(v) {{
@@ -6157,21 +6493,10 @@ html_template = f"""<!DOCTYPE html>
         ? `<span class="badge badge-success">OA</span>` 
         : `<span class="badge badge-danger">Not OA</span>`;
 
-      const plWeekBadge = (r[36] === 'CLEAR')
-        ? `<span class="badge badge-success">CLEAR</span>`
-        : (r[36] ? `<span class="badge badge-warning">${{r[36]}}</span>` : '-');
-
-      const rhiWeekBadge = (r[26] === 'Pass')
-        ? `<span class="badge badge-success">Pass</span>`
-        : (r[26] === 'Fail' ? `<span class="badge badge-danger">Fail</span>` : (r[26] || '-'));
-
-      const thiWeekBadge = (r[29] === 'Pass')
-        ? `<span class="badge badge-success">Pass</span>`
-        : (r[29] === 'Fail' ? `<span class="badge badge-danger">Fail</span>` : (r[29] || '-'));
-
-      const availBadge = (r[34] === 'Achieved')
-        ? `<span class="badge badge-success">Achieved</span>`
-        : (r[34] || '-');
+      const plWeekBadge = fmtPlWeekBadge(r[36]);
+      const rhiWeekBadge = fmtPassFailBadge(r[26]);
+      const thiWeekBadge = fmtPassFailBadge(r[29]);
+      const availBadge = fmtAvailBadge(r[34]);
 
       rowsHtml += `<tr>
         <td style="color:var(--text-dim);font-family:'JetBrains Mono'">${{i + 1}}</td>
@@ -6749,7 +7074,7 @@ html_template = f"""<!DOCTYPE html>
   }}
 
   function exportProgressToCSV() {{
-    const isSep = (activePeriod === 'SEP26');
+    const cfg = PERIOD_CFG[activePeriod] || PERIOD_CFG.OCT26;
     const headers = [
       'Site ID', 'Site Name', 'Branch', 'Kabupaten', 'Status PnL', 'GAP Dist',
       'Defisit / Margin (Rp)', 'Cost (Rp)',
@@ -6790,7 +7115,7 @@ html_template = f"""<!DOCTYPE html>
     const blob = new Blob([csv.join('\\\\n')], {{ type: 'text/csv;charset=utf-8;' }});
     const link = document.createElement('a');
     link.href = URL.createObjectURL(blob);
-    link.download = `Progress_Action_Tracker_${{isSep ? 'Sep26' : 'Aug26'}}_${{new Date().toISOString().slice(0,10)}}.csv`;
+    link.download = `Progress_Action_Tracker_${{cfg.fileTag}}_${{new Date().toISOString().slice(0,10)}}.csv`;
     link.click();
   }}
 
@@ -7024,9 +7349,7 @@ html_template = f"""<!DOCTYPE html>
         ? `<span class="badge badge-success">OA</span>` 
         : `<span class="badge badge-danger">Not OA</span>`;
 
-      const plWeekBadge = (r[36] === 'CLEAR')
-        ? `<span class="badge badge-success">CLEAR</span>`
-        : (r[36] ? `<span class="badge badge-warning">${{r[36]}}</span>` : '-');
+      const plWeekBadge = fmtPlWeekBadge(r[36]);
 
       rowsHtml += `<tr>
         <td style="color:var(--text-dim);font-family:'JetBrains Mono'">${{i + 1}}</td>
@@ -7060,15 +7383,15 @@ html_template = f"""<!DOCTYPE html>
         <td class="new-col-td" style="color:#fcd34d">${{r[23] || '-'}}</td>
         <td class="new-col-td" style="color:#6ee7b7">${{r[24] || '-'}}</td>
         <td class="new-col-td" style="color:#6ee7b7">${{r[25] || '-'}}</td>
-        <td class="new-col-td" style="font-family:'JetBrains Mono'">${{r[26] ? (r[26] === 'Pass' ? '<span class="badge badge-success">Pass</span>' : (r[26] === 'Fail' ? '<span class="badge badge-danger">Fail</span>' : r[26])) : '-'}}</td>
+        <td class="new-col-td" style="font-family:'JetBrains Mono'">${{fmtPassFailBadge(r[26])}}</td>
         <td class="new-col-td" style="color:#c4b5fd">${{r[27] || '-'}}</td>
         <td class="new-col-td" style="color:#c4b5fd">${{r[28] || '-'}}</td>
-        <td class="new-col-td" style="font-family:'JetBrains Mono'">${{r[29] ? (r[29] === 'Pass' ? '<span class="badge badge-success">Pass</span>' : (r[29] === 'Fail' ? '<span class="badge badge-danger">Fail</span>' : r[29])) : '-'}}</td>
+        <td class="new-col-td" style="font-family:'JetBrains Mono'">${{fmtPassFailBadge(r[29])}}</td>
         <td class="new-col-td" style="color:#7dd3fc">${{r[30] || '-'}}</td>
         <td class="new-col-td" style="color:#7dd3fc">${{r[31] || '-'}}</td>
         <td class="new-col-td">${{r[32] ? '<span class="badge badge-purple">' + r[32] + '</span>' : '-'}}</td>
         <td class="new-col-td" style="font-family:'JetBrains Mono'">${{r[33] || '-'}}</td>
-        <td class="new-col-td">${{r[34] ? (r[34] === 'Achieved' ? '<span class="badge badge-success">Achieved</span>' : r[34]) : '-'}}</td>
+        <td class="new-col-td">${{fmtAvailBadge(r[34])}}</td>
         <td class="new-col-td" style="color:#fbbf24">${{r[35] || '-'}}</td>
         <td class="new-col-td">${{plWeekBadge}}</td>
         <td class="new-col-td" style="color:#93c5fd">${{r[37] || '-'}}</td>
@@ -7087,11 +7410,11 @@ html_template = f"""<!DOCTYPE html>
 
   // Export Filtered Period Sheet To CSV
   function exportFilteredAugToCSV() {{
-    const isSep = (activePeriod === 'SEP26');
+    const cfg = PERIOD_CFG[activePeriod] || PERIOD_CFG.OCT26;
     const headers = [
       'Site ID', 'Site Name', 'NOP', 'Branch', 'Kabupaten', 'Kelas Site', 'Status OA', 'Type Site', 'BTS Equip',
-      isSep ? 'Revenue Sep-26 (Rp)' : 'Revenue Aug-26 (Rp)', 'Direct Cost (Rp)', 'Margin (Rp)', '% Margin', 'Status PnL',
-      'GAP Dist', 'Inline SSGJ', 'Program Group', 'Priority Sales', 'Priority Network', 'Intervention Flag', isSep ? 'Status Sep' : 'Status Aug', 'Payload',
+      cfg.revCol, 'Direct Cost (Rp)', 'Margin (Rp)', '% Margin', 'Status PnL',
+      'GAP Dist', 'Inline SSGJ', 'Program Group', 'Priority Sales', 'Priority Network', 'Intervention Flag', cfg.statusCol, 'Payload',
       'Action to be taken SQA', 'Update Action SQA',
       'Action to be taken Sales', 'Update Action Sales',
       'Action to be taken NOP', 'Update Action NOP',
@@ -7123,7 +7446,7 @@ html_template = f"""<!DOCTYPE html>
     const blob = new Blob([csv.join('\\n')], {{ type: 'text/csv;charset=utf-8;' }});
     const link = document.createElement('a');
     link.href = URL.createObjectURL(blob);
-    link.download = `Database_Site_${{isSep ? 'Sep26' : 'Aug26'}}_${{new Date().toISOString().slice(0,10)}}.csv`;
+    link.download = `Database_Site_${{cfg.fileTag}}_${{new Date().toISOString().slice(0,10)}}.csv`;
     link.click();
   }}
 
@@ -7327,11 +7650,13 @@ html_template = f"""<!DOCTYPE html>
       const pParam = (new URLSearchParams(window.location.search).get('period') || '').toLowerCase();
       if (pParam === 'aug' || pParam === 'aug26' || pParam === 'agustus') {{
         switchPeriod('AUG26', true);
-      }} else {{
+      }} else if (pParam === 'sep' || pParam === 'sep26' || pParam === 'september') {{
         switchPeriod('SEP26', true);
+      }} else {{
+        switchPeriod('OCT26', true);
       }}
     }} catch (e) {{
-      switchPeriod('SEP26', true);
+      switchPeriod('OCT26', true);
     }}
     if (typeof renderFlipSection === 'function') renderFlipSection();
   }});
@@ -7349,25 +7674,25 @@ html_template = f"""<!DOCTYPE html>
 </html>
 """
 
-output_path = r"C:\Users\Zulfahmi Asriadi\.gemini\antigravity-ide\scratch\pivot_master_dashboard.html"
+scratch_dir = os.environ.get("OUTPUT_DIR") or r"C:\Users\Zulfahmi Asriadi\.gemini\antigravity-ide\scratch"
+output_path = os.environ.get("OUTPUT_HTML") or os.path.join(scratch_dir, "pivot_master_dashboard.html")
 with open(output_path, "w", encoding="utf-8") as f:
     f.write(html_template)
 
-
-scratch_dir = r"C:\Users\Zulfahmi Asriadi\.gemini\antigravity-ide\scratch"
 version_info = {
     "version": build_timestamp_hash,
     "last_updated": current_time_str,
-    "rows": len(sep_rows),
+    "rows": len(oct_rows),
+    "oct_loss": oct_meta['branchStats']['ALL']['loss_num'],
     "sep_loss": sep_meta['branchStats']['ALL']['loss_num'],
     "aug_loss": aug_meta['branchStats']['ALL']['loss_num'],
     "branches": ["AMBON", "JAYAPURA", "SORONG", "TIMIKA"]
 }
 with open(os.path.join(scratch_dir, "version.json"), "w", encoding="utf-8") as vf:
     json.dump(version_info, vf, indent=2)
-repo_path = r"C:\Users\Zulfahmi Asriadi\sqa-puma-site-loss"
-if os.path.exists(repo_path):
+repo_path = os.environ.get("REPO_DIR") or r"C:\Users\Zulfahmi Asriadi\sqa-puma-site-loss"
+if not os.environ.get("SKIP_REPO_WRITE") and os.path.exists(repo_path):
     with open(os.path.join(repo_path, "version.json"), "w", encoding="utf-8") as vf:
         json.dump(version_info, vf, indent=2)
 
-print(f"Generated complete dashboard HTML with Progress Tab in Branch Focus: {len(html_template)} bytes")
+print(f"Generated complete 3-period (Aug/Sep/Oct '26) dashboard HTML: {len(html_template):,} bytes | OCT={len(oct_rows)} ({oct_meta['branchStats']['ALL']['loss']} Loss, {oct_meta['branchStats']['ALL']['pPct']}) | SEP={len(sep_rows)} ({sep_meta['branchStats']['ALL']['loss']} Loss) | AUG={len(aug_rows)} ({aug_meta['branchStats']['ALL']['loss']} Loss)")
